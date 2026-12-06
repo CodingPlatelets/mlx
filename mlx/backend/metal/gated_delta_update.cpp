@@ -134,10 +134,6 @@ void GatedDeltaUpdate::eval_gpu(
   out.set_data(allocator::malloc(out.nbytes()));
   hf.set_data(allocator::malloc(hf.nbytes()));
 
-  array zero(0, out.dtype());
-  compute_encoder.add_temporary(zero);
-  fill_gpu(zero, out, s);
-
   // The forward is inference-only here: the vjp runs its own save pass. The
   // kernel declares buffers 9, 10 and 11 unconditionally, so bind a placeholder
   // and turn the stores off with the function constant.
@@ -147,33 +143,91 @@ void GatedDeltaUpdate::eval_gpu(
       {&vectorized_g, MTL::DataType::DataTypeBool, 201},
   };
 
-  array dummy = scratch_alloc({1}, float32, s);
-
   switch (C) {
     case 16: {
+      const bool staged = q.dtype() == bfloat16 && Hk == 16 && Hv == 32 &&
+          T >= 64 && config::get("MLX_GATED_DELTA_STAGED", 1);
+      const bool wide =
+          staged && config::get("MLX_GATED_DELTA_STAGED_CHUNK", 16) == 32;
+      const int chunk = wide ? 32 : C;
+      const int kernel_ckpt = chunk == C ? ckpt : 1;
       std::string base_name =
-          fmt::format("gated_delta_fused_nax_{}_{}_{}", suffix, C, ckpt);
+          fmt::format("gated_delta_fused_nax_{}_{}_{}", suffix, chunk, kernel_ckpt);
+      const bool aligned =
+          q.offset() % (4 * q.itemsize()) == 0 &&
+          k.offset() % (4 * k.itemsize()) == 0 &&
+          v.offset() % (4 * v.itemsize()) == 0 && h0.offset() % 16 == 0;
+      auto dummy = scratch_alloc({1}, float32, s);
 
-      auto delta_kernel = get_gated_delta_nax_kernel(
-          d, base_name, base_name, func_consts, q, Dk, Dv, Hk, Hv, C, ckpt);
+      auto dispatch = [&](uint16_t stage,
+                          const std::string& name,
+                          array& chunk_data,
+                          MTL::Size grid,
+                          MTL::Size threads) {
+        auto nax_consts = func_consts;
+        nax_consts.emplace_back(&stage, MTL::DataType::DataTypeUShort, 202);
+        const bool vector_load = stage == 2 && aligned;
+        nax_consts.emplace_back(&vector_load, MTL::DataType::DataTypeBool, 203);
+        auto delta_kernel = get_gated_delta_nax_kernel(
+            d,
+            base_name,
+            vector_load ? name + "_vec4" : name,
+            nax_consts,
+            q,
+            Dk,
+            Dv,
+            Hk,
+            Hv,
+            chunk,
+            kernel_ckpt);
+        compute_encoder.set_compute_pipeline_state(delta_kernel);
+        compute_encoder.set_input_array(q, 0);
+        compute_encoder.set_input_array(k, 1);
+        compute_encoder.set_input_array(v, 2);
+        compute_encoder.set_input_array(h0, 3);
+        compute_encoder.set_input_array(g, 4);
+        compute_encoder.set_input_array(beta, 5);
+        compute_encoder.set_bytes(T, 8);
+        compute_encoder.set_input_array(dummy, 9);
+        compute_encoder.set_input_array(dummy, 11);
+        if (stage == 1) {
+          compute_encoder.set_input_array(out, 6);
+          compute_encoder.set_input_array(hf, 7);
+          compute_encoder.set_output_array(chunk_data, 10);
+        } else {
+          compute_encoder.set_output_array(out, 6);
+          compute_encoder.set_output_array(hf, 7);
+          compute_encoder.set_input_array(chunk_data, 10);
+        }
+        compute_encoder.dispatch_threads(grid, threads);
+      };
 
-      compute_encoder.set_compute_pipeline_state(delta_kernel);
-      compute_encoder.set_input_array(q, 0);
-      compute_encoder.set_input_array(k, 1);
-      compute_encoder.set_input_array(v, 2);
-      compute_encoder.set_input_array(h0, 3); // initial state in
-      compute_encoder.set_input_array(g, 4);
-      compute_encoder.set_input_array(beta, 5);
-      compute_encoder.set_output_array(out, 6);
-      compute_encoder.set_output_array(hf, 7); // final state out
-      compute_encoder.set_bytes(T, 8);
-      compute_encoder.set_output_array(dummy, 9); // state_cache
-      compute_encoder.set_output_array(dummy, 10); // chunk_mats
-      compute_encoder.set_output_array(dummy, 11); // chunk_delta
-
-      auto grid = MTL::Size(32, Dv / 16, B * Hv);
-      auto threads = MTL::Size(32, 4, 1);
-      compute_encoder.dispatch_threads(grid, threads);
+      if (staged) {
+        const int n_chunks = 1 + (T - 1) / chunk;
+        const int matrix_size = chunk * (chunk + (wide ? 16 : 4)) / 2;
+        const int chunk_data_size = 2 * matrix_size + 4 * chunk + (wide ? 0 : 4);
+        auto chunks =
+            scratch_alloc({B, Hv, n_chunks, chunk_data_size}, float32, s);
+        dispatch(
+            1,
+            base_name + "_prepare",
+            chunks,
+            MTL::Size(32, 2 * n_chunks, B * Hk),
+            MTL::Size(32, 2, 1));
+        dispatch(
+            2,
+            base_name + "_propagate",
+            chunks,
+            MTL::Size(32, Dv / 16, B * Hv),
+            MTL::Size(32, 2, 1));
+      } else {
+        dispatch(
+            0,
+            base_name,
+            dummy,
+            MTL::Size(32, Dv / 16, B * Hv),
+            MTL::Size(32, 4, 1));
+      }
       break;
     }
     case 8: {
@@ -206,11 +260,24 @@ void GatedDeltaUpdate::eval_gpu(
       std::string base_name =
           fmt::format("seq_gated_delta_{}_{}", suffix, ckpt);
 
+      const bool vector_load =
+          T <= 4 && !vectorized_g && h0.offset() % 16 == 0 &&
+          q.offset() % (4 * q.itemsize()) == 0 &&
+          k.offset() % (4 * k.itemsize()) == 0;
+      const bool pair_rows =
+          vector_load && q.dtype() == bfloat16 && Hk == 16 && Hv == 32;
+      const uint16_t decode_steps = pair_rows ? T : 0;
+      auto seq_consts = func_consts;
+      seq_consts.emplace_back(&vector_load, MTL::DataType::DataTypeBool, 202);
+      seq_consts.emplace_back(&decode_steps, MTL::DataType::DataTypeUShort, 203);
+      auto hash_name = vectorized_g ? base_name + "_vecg" : base_name;
+      if (pair_rows) {
+        hash_name += fmt::format("_vec4_pair{}", decode_steps);
+      } else if (vector_load) {
+        hash_name += "_vec4";
+      }
       auto delta_kernel = get_gated_delta_kernel(
-          d,
-          base_name,
-          vectorized_g ? base_name + "_vecg" : base_name,
-          func_consts);
+          d, base_name, hash_name, seq_consts);
 
       compute_encoder.set_compute_pipeline_state(delta_kernel);
 
@@ -226,7 +293,7 @@ void GatedDeltaUpdate::eval_gpu(
       compute_encoder.set_bytes(T, 8);
       // Slot 9 is gated off by the function constant, so it stays unbound.
 
-      auto grid = MTL::Size(32, Dv, B * Hv);
+      auto grid = MTL::Size(32, Dv / (pair_rows ? 2 : 1), B * Hv);
       auto threads = MTL::Size(32, 4, 1);
       compute_encoder.dispatch_threads(grid, threads);
       break;
@@ -370,11 +437,16 @@ void GatedDeltaUpdateVJP::eval_gpu(
         std::string base_name =
             fmt::format("gated_delta_fused_nax_{}{}", suffix, ckpt_suffix);
 
+        const uint16_t stage = 0;
+        const bool vector_load = false;
+        auto nax_consts = save_consts;
+        nax_consts.emplace_back(&stage, MTL::DataType::DataTypeUShort, 202);
+        nax_consts.emplace_back(&vector_load, MTL::DataType::DataTypeBool, 203);
         auto delta_kernel = get_gated_delta_nax_kernel(
             d,
             base_name,
             fmt::format("{}_save", base_name),
-            save_consts,
+            nax_consts,
             q,
             Dk,
             Dv,
@@ -486,11 +558,16 @@ void GatedDeltaUpdateVJP::eval_gpu(
         std::string base_name =
             fmt::format("seq_gated_delta_{}{}", suffix, ckpt_suffix);
 
+        const bool vector_load = false;
+        const uint16_t decode_steps = 0;
+        auto seq_consts = save_consts;
+        seq_consts.emplace_back(&vector_load, MTL::DataType::DataTypeBool, 202);
+        seq_consts.emplace_back(&decode_steps, MTL::DataType::DataTypeUShort, 203);
         auto delta_kernel = get_gated_delta_kernel(
             d,
             base_name,
             vectorized_g ? base_name + "_save_vecg" : base_name + "_save",
-            save_consts);
+            seq_consts);
 
         compute_encoder.set_compute_pipeline_state(delta_kernel);
         compute_encoder.set_input_array(q, 0);

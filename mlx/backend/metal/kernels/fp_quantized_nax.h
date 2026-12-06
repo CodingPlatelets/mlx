@@ -2,6 +2,9 @@
 
 #include <metal_simdgroup>
 #include <metal_stdlib>
+#if __METAL_VERSION__ >= 410
+#include <metal_packed_numeric>
+#endif
 
 #include "mlx/backend/metal/kernels/fp4.h"
 #include "mlx/backend/metal/kernels/fp8.h"
@@ -67,6 +70,33 @@ inline void dequantize(uint8_t w, float scale, threadgroup U* w_local) {
   } else {
     w_local[0] = static_cast<U>(scale * Dequantize<8, float>{}(w));
   }
+}
+
+METAL_FUNC float2 unpack_mxfp8_pair(uint q) {
+  const uint magnitude = q & 0x007f007f;
+  const uint nan = ((magnitude + 0x00010001) & 0x00800080) << 7;
+  const uint sign = (q & 0x00800080) << 8;
+  return float2(as_type<half2>((magnitude << 7) | nan | sign)) * 256.0f;
+}
+
+METAL_FUNC float4 unpack_mxfp8(uint word) {
+#if __METAL_VERSION__ >= 410
+  using Packed = packed_metal_fp8_e4m3<4>;
+  return unpack<float>(Packed(as_type<Packed::storage_type>(word)));
+#else
+  const float2 lo = unpack_mxfp8_pair(word & 0x00ff00ff);
+  const float2 hi = unpack_mxfp8_pair((word >> 8) & 0x00ff00ff);
+  return float4(lo.x, hi.x, lo.y, hi.y);
+#endif
+}
+
+METAL_FUNC vec<float, 8> unpack_mxfp8(uint2 words) {
+#if __METAL_VERSION__ >= 410
+  using Packed = packed_metal_fp8_e4m3<8>;
+  return unpack<float>(Packed(as_type<Packed::storage_type>(words)));
+#else
+  return vec<float, 8>(unpack_mxfp8(words.x), unpack_mxfp8(words.y));
+#endif
 }
 
 template <
@@ -173,6 +203,31 @@ struct QuantizedBlockLoader {
         dequantize<T, bits>(
             src[k * bytes_per_pack], scale, dst + k * pack_factor);
         k++;
+      }
+    }
+  }
+
+  void load_mxfp8(int dst_offset = 0) const thread {
+    static_assert(
+        bits == 8 && group_size == 32 && n_reads == group_size,
+        "Each thread loads one MXFP8 group");
+    const float scale = float(dequantize_scale<T, group_size>(*scales));
+    const auto words = (const device packed_uint2*)src;
+    auto vals = (threadgroup vec<T, 8>*)(dst + dst_offset);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < n_reads / 8; i++) {
+      vals[i] = vec<T, 8>(unpack_mxfp8(uint2(words[i])) * scale);
+    }
+  }
+
+  void load_mxfp8_safe(short2 src_tile_dim) const thread {
+    if (bi < src_tile_dim.y && bj < src_tile_dim.x) {
+      load_mxfp8();
+    } else {
+      auto vals = (threadgroup vec<T, 4>*)dst;
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < n_reads / 4; i++) {
+        vals[i] = vec<T, 4>(T(0));
       }
     }
   }
@@ -433,6 +488,17 @@ struct FpQuantizedBlockLoaderStaged {
 
   // Dequantize 4 values at a time, then write 8 values per store
   void store(threadgroup T* dst) const thread {
+    if constexpr (group_size == 32 && bits == 8) {
+      auto vals = (threadgroup vec<T, 8>*)(dst + bi * dst_ld + bj);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < n_vals; i += 8) {
+        const uint2 words = uint2(raw[i / 4], raw[i / 4 + 1]);
+        const float scale =
+            dequantize_scale<float, group_size>(s[i / group_size]);
+        vals[i / 8] = vec<T, 8>(unpack_mxfp8(words) * scale);
+      }
+      return;
+    }
     constexpr short vals_per_word = 4 * pack_factor;
     T v[n_vals];
     STEEL_PRAGMA_UNROLL
@@ -478,7 +544,7 @@ METAL_FUNC void fp_qmm_t_nax_staged_impl(
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  static_assert(BK == 64 && BN == 64, "64-column tiles");
+  static_assert(BK == 64 && (BN == 32 || BN == 64), "Whole K and column tiles");
   static_assert(SM > 0 && SM % 16 == 0 && BM % SM == 0, "Whole row fragments");
   static_assert(
       sizeof(T) == 2 && sizeof(Wtype) == 2,
@@ -1362,6 +1428,8 @@ template <
   using AccumType = float;
 
   const bool sg_active = sgp_sm > 0;
+  constexpr bool mxfp8 =
+      transpose && group_size == 32 && bits == 8 && !has_global_scale;
 
   NAXTile<AccumType, TM, TN> Dtile;
   Dtile.clear();
@@ -1382,7 +1450,11 @@ template <
     dispatch_bool(align_N || !is_unaligned_bn, [&](auto kAlignedN) {
       for (int k = 0; k < K_it; k++) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if constexpr (kAlignedN.value) {
+        if constexpr (mxfp8 && kAlignedN.value) {
+          loader_w.load_mxfp8();
+        } else if constexpr (mxfp8) {
+          loader_w.load_mxfp8_safe(short2(BK, tgp_bn));
+        } else if constexpr (kAlignedN.value) {
           loader_w.load_unsafe();
         } else {
           loader_w.load_safe(
@@ -1391,9 +1463,9 @@ template <
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        STEEL_PRAGMA_NO_UNROLL
-        for (int kk1 = 0; kk1 < BK; kk1 += SK) {
-          if (sg_active) {
+        if (sg_active) {
+          STEEL_PRAGMA_NO_UNROLL
+          for (int kk1 = 0; kk1 < BK; kk1 += SK) {
             NAXTile<T, TM, TK> Atile;
             NAXTile<Wtype, BR, BC> Btile;
 
@@ -1430,7 +1502,11 @@ template <
 
       if (!align_K) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        loader_w.load_safe(tile_w);
+        if constexpr (mxfp8) {
+          loader_w.load_mxfp8_safe(tile_w);
+        } else {
+          loader_w.load_safe(tile_w);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         STEEL_PRAGMA_NO_UNROLL
@@ -1480,6 +1556,159 @@ template <
       }
     });
   });
+}
+
+template <int BM>
+[[kernel]] void fp_gather_qmm_rhs_tiles(
+    const device uint32_t* indices [[buffer(0)]],
+    device int4* tiles [[buffer(1)]],
+    const constant int& M [[buffer(2)]],
+    const constant int& E [[buffer(3)]],
+    const constant int& grid_rows [[buffer(4)]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int threads = 256;
+  constexpr int simdgroups = threads / SIMD_SIZE;
+  threadgroup int starts[threads + 1];
+  threadgroup int counts[simdgroups];
+
+  int start = M;
+  if (lid < uint(E)) {
+    int lo = 0;
+    int hi = M;
+    while (lo < hi) {
+      const int mid = lo + (hi - lo) / 2;
+      if (indices[mid] < lid) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    start = lo;
+  }
+  starts[lid] = start;
+  if (lid == threads - 1) {
+    starts[threads] = M;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int end = starts[lid + 1];
+  const int n = (end - start + BM - 1) / BM;
+  const int prefix = simd_prefix_inclusive_sum(n);
+  if (simd_lid == SIMD_SIZE - 1) {
+    counts[simd_gid] = prefix;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  int first = prefix - n;
+  int total = 0;
+  STEEL_PRAGMA_UNROLL
+  for (int sg = 0; sg < simdgroups; ++sg) {
+    const int count = counts[sg];
+    first += sg < int(simd_gid) ? count : 0;
+    total += count;
+  }
+  for (int i = 0; i < n; ++i) {
+    const int row = start + i * BM;
+    tiles[first + i] = int4(row, min(BM, end - row), lid, 0);
+  }
+  for (int i = total + int(lid); i < grid_rows; i += threads) {
+    tiles[i] = int4(-1, 0, 0, 0);
+  }
+}
+
+template <typename T, int group_size, int bits, int BM>
+[[kernel]] void fp_gather_qmm_rhs_staged(
+    const device T* x [[buffer(0)]],
+    const device uint32_t* w [[buffer(1)]],
+    const device uint8_t* scales [[buffer(2)]],
+    const device int4* tiles [[buffer(4)]],
+    device T* y [[buffer(5)]],
+    const constant int& N [[buffer(7)]],
+    const constant int& K [[buffer(8)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int BN = 64;
+  constexpr int BK = 64;
+  constexpr int BK_padded = BK + 8;
+  constexpr int tile_size = BN * BK_padded;
+  constexpr int SM = BM / 2;
+  constexpr int SN = BN / 2;
+  constexpr int SK = 32;
+  constexpr int TM = SM / 16;
+  constexpr int TN = SN / 16;
+  constexpr int TK = SK / 16;
+  using Loader = QuantizedBlockLoader<
+      bfloat,
+      BN,
+      BK,
+      BK_padded,
+      1,
+      4 * SIMD_SIZE,
+      group_size,
+      bits,
+      false>;
+  threadgroup bfloat Ws[2 * tile_size];
+
+  const int4 tile = tiles[tid.y];
+  if (tile.x < 0) {
+    return;
+  }
+  const int tm = SM * (simd_gid / 2);
+  const int tn = SN * (simd_gid % 2);
+  const int rows = clamp(tile.y - tm, 0, SM);
+  const int64_t col = int64_t(tile.z) * N + tid.x * BN;
+  const device T* xn = x + int64_t(tile.x + tm) * K;
+  Loader loader(
+      (const device uint8_t*)w + col * K,
+      scales + col * (K / group_size),
+      K,
+      Ws,
+      simd_gid,
+      simd_lid);
+
+  NAXTile<float, TM, TN> accum;
+  accum.clear();
+  loader.load_mxfp8();
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int k = 0, stage = 0; k < K; k += BK, stage ^= 1) {
+    if (rows > 0) {
+      const threadgroup bfloat* ws = Ws + stage * tile_size + tn * BK_padded;
+      STEEL_PRAGMA_UNROLL
+      for (int kk = 0; kk < BK; kk += SK) {
+        NAXTile<T, TM, TK> a;
+        NAXTile<bfloat, TN, TK> b;
+        if (rows == SM) {
+          a.load(xn + k + kk, K);
+        } else {
+          a.load_rows(xn + k + kk, K, short(rows));
+        }
+        b.template load<bfloat, BK_padded, 1>(ws + kk);
+        tile_matmad_nax(
+            accum,
+            a,
+            metal::bool_constant<false>{},
+            b,
+            metal::bool_constant<true>{});
+      }
+    }
+    if (k + BK < K) {
+      loader.next();
+      loader.load_mxfp8((stage ^ 1) * tile_size);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  if (rows > 0) {
+    y += int64_t(tile.x + tm) * N + tid.x * BN + tn;
+    if (rows == SM) {
+      accum.store(y, N);
+    } else {
+      accum.store_rows(y, N, short(rows));
+    }
+  }
 }
 
 template <

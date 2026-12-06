@@ -784,6 +784,192 @@ METAL_FUNC void fp_qmv_wide_impl(
   }
 }
 
+METAL_FUNC float4 mxfp8_unpack(uint packed) {
+  const uint4 bytes = uint4(as_type<uchar4>(packed));
+  const uint4 magnitude = bytes & 127u;
+  const uint4 sign = (bytes & 128u) << 24;
+  // An exponent of zero has no implicit leading one.
+  const bool4 denormal = magnitude < 8u;
+  const uint4 exponent_bias = select(uint4(120u), uint4(121u), denormal);
+  const float4 normal =
+      as_type<float4>((magnitude << 20) + (exponent_bias << 23));
+  const float4 bias = select(float4(0), float4(0x1.0p-6f), denormal);
+  const uint4 decoded = select(
+      as_type<uint4>(normal - bias), uint4(0x7ff00000u), magnitude == 127u);
+  return as_type<float4>(sign | decoded);
+}
+
+template <int RN, int N = 0>
+METAL_FUNC void mxfp8_qmv_load(
+    const device uint32_t* weights,
+    const device uint8_t* scales,
+    thread float4* decoded,
+    thread float* block_scale,
+    int packs,
+    int groups,
+    uint k,
+    uint lane) {
+  decoded[N] = mxfp8_unpack(weights[size_t(N) * packs + k]);
+  // Load the four group scales together, then distribute them across the SIMD.
+  uint codes = 0;
+  if (lane == 0) {
+    const auto block = reinterpret_cast<const device packed_uchar4*>(
+        scales + size_t(N) * groups + k / 8);
+    codes = as_type<uint>(uchar4(*block));
+  }
+  const uint exponent = (simd_broadcast(codes, 0) >> (lane & 24u)) & 255u;
+  // Exponents 0 and 255 encode the smallest scale and a quiet NaN.
+  const uint special = select(0u, 0x400000u, ((exponent + 1) & 254) == 0);
+  block_scale[N] = as_type<float>((exponent << 23) | special);
+  if constexpr (N + 1 < RN) {
+    mxfp8_qmv_load<RN, N + 1>(
+        weights, scales, decoded, block_scale, packs, groups, k, lane);
+  }
+}
+
+template <typename T, int M, int RN, int I = 0>
+METAL_FUNC void mxfp8_qmv_accumulate(
+    const device vec<T, 4>* inputs,
+    const thread float4* decoded,
+    const thread float* scale,
+    thread float (&sums)[RN][M],
+    int packs,
+    uint k,
+    float4 a = {}) {
+  constexpr int m = I / RN;
+  constexpr int n = I % RN;
+  if constexpr (n == 0) {
+    a = float4(inputs[size_t(m) * packs + k]);
+  }
+  sums[n][m] += scale[n] * dot(decoded[n], a);
+  if constexpr (I + 1 < RN * M) {
+    mxfp8_qmv_accumulate<T, M, RN, I + 1>(
+        inputs, decoded, scale, sums, packs, k, a);
+  }
+}
+
+template <typename T, int M, int RN, int I = 0>
+METAL_FUNC void mxfp8_qmv_store(
+    device T* y,
+    const thread float (&sums)[RN][M],
+    int N,
+    uint first_n,
+    uint lane) {
+  constexpr int m = I / RN;
+  constexpr int n = I % RN;
+  const float sum = simd_sum(sums[n][m]);
+  if (lane == 0) {
+    y[size_t(m) * N + first_n + n] = static_cast<T>(sum);
+  }
+  if constexpr (I + 1 < RN * M) {
+    mxfp8_qmv_store<T, M, RN, I + 1>(y, sums, N, first_n, lane);
+  }
+}
+
+template <typename T, int M, int RN>
+METAL_FUNC void mxfp8_qmv_coalesced_rows(
+    const device uint32_t* weights,
+    const device uint8_t* scales,
+    const device T* x,
+    device T* y,
+    int K,
+    int N,
+    uint first_n,
+    uint lane) {
+  const int packs = K / 4;
+  const int groups = K / 32;
+  weights += size_t(first_n) * packs;
+  scales += size_t(first_n) * groups;
+  const auto inputs = reinterpret_cast<const device vec<T, 4>*>(x);
+
+  float sums[RN][M] = {};
+  for (uint k = lane; k < uint(packs); k += SIMD_SIZE) {
+    float4 decoded[RN];
+    float scale[RN];
+    mxfp8_qmv_load<RN>(weights, scales, decoded, scale, packs, groups, k, lane);
+    mxfp8_qmv_accumulate<T, M, RN>(inputs, decoded, scale, sums, packs, k);
+  }
+  mxfp8_qmv_store<T, M, RN>(y, sums, N, first_n, lane);
+}
+
+template <typename T, int M, int RN>
+METAL_FUNC void mxfp8_qmv_coalesced_tile(
+    const device uint32_t* weights,
+    const device uint8_t* scales,
+    const device T* x,
+    device T* y,
+    int K,
+    int N,
+    uint tile,
+    uint simd_group,
+    uint lane) {
+  constexpr int simds = 8;
+  constexpr int tile_n = RN * simds;
+  uint n = tile * simds + simd_group;
+  if constexpr (RN > 1) {
+    const uint full_tiles = N / tile_n;
+    if (tile < full_tiles) {
+      const uint first_n = tile * tile_n + simd_group * RN;
+      mxfp8_qmv_coalesced_rows<T, M, RN>(
+          weights, scales, x, y, K, N, first_n, lane);
+      return;
+    }
+    n += full_tiles * (tile_n - simds);
+  }
+  if (n < uint(N)) {
+    mxfp8_qmv_coalesced_rows<T, M, 1>(weights, scales, x, y, K, N, n, lane);
+  }
+}
+
+template <typename T, int M, int RN>
+[[kernel]] void mxfp8_qmv_coalesced(
+    const device uint32_t* weights [[buffer(0)]],
+    const device uint8_t* scales [[buffer(1)]],
+    const device T* x [[buffer(2)]],
+    device T* y [[buffer(3)]],
+    constant int& K [[buffer(4)]],
+    constant int& N [[buffer(5)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  mxfp8_qmv_coalesced_tile<T, M, RN>(
+      weights, scales, x, y, K, N, tid.x, simd_group, lane);
+}
+
+template <typename T, int RN>
+[[kernel]] void mxfp8_gather_qmv_coalesced(
+    const device uint32_t* weights [[buffer(0)]],
+    const device uint8_t* scales [[buffer(1)]],
+    const device T* x [[buffer(2)]],
+    const device uint32_t* lhs [[buffer(3)]],
+    const device uint32_t* rhs [[buffer(4)]],
+    device T* y [[buffer(5)]],
+    constant int& K [[buffer(6)]],
+    constant int& N [[buffer(7)]],
+    constant int& batch_ndims [[buffer(8)]],
+    const constant int* batch_shape [[buffer(9)]],
+    const constant int64_t* lhs_strides [[buffer(10)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint route = tid.z;
+  const uint expert = rhs[route];
+  const int64_t loc = batch_ndims == 1
+      ? int64_t(route) * lhs_strides[0]
+      : elem_to_loc<int64_t>(route, batch_shape, lhs_strides, batch_ndims);
+  const size_t weight_offset = size_t(expert) * N * K;
+  mxfp8_qmv_coalesced_tile<T, 1, RN>(
+      weights + weight_offset / 4,
+      scales + weight_offset / 32,
+      x + size_t(lhs[loc]) * K,
+      y + size_t(route) * N,
+      K,
+      N,
+      tid.x,
+      simd_group,
+      lane);
+}
+
 template <typename T, int group_size, int bits, bool has_global_scale = false>
 METAL_FUNC void fp_qvm_impl(
     const device uint32_t* w,

@@ -5,6 +5,8 @@
 
 constant bool save_state [[function_constant(200)]];
 constant bool vectorized_g [[function_constant(201)]];
+constant bool gated_delta_vector_load [[function_constant(202)]];
+constant ushort gated_delta_decode_steps [[function_constant(203)]];
 
 #define AT(TILE, IDX) TILE.thread_elements()[IDX]
 #define SUB(TILE0, TILE1, TILE2)                \
@@ -265,26 +267,65 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C>
   }
 }
 
-/*
-    auto grid   = MTL::Size(32, Dv, B * Hv);
-    auto threads = MTL::Size(32, 4, 1);
- */
-template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
-[[kernel]] void gated_delta_seq(
-    const device InT* q [[buffer(0)]],
-    const device InT* k [[buffer(1)]],
-    const device InT* v [[buffer(2)]],
-    const device float* state_in [[buffer(3)]],
-    const device float* g [[buffer(4)]], // [B, T, Hv]
-    const device float* beta [[buffer(5)]], // [B, T, Hv]
-    device InT* y [[buffer(6)]], // [B, T, Hv, Dv]
-    device float* state_out [[buffer(7)]], // [B, Hv, Dv, Dk]
-    constant int& T [[buffer(8)]],
-    device float* state_cache [[buffer(9), function_constant(save_state)]],
-    uint3 thread_position_in_grid [[thread_position_in_grid]],
-    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
-  auto n = thread_position_in_grid.z;
+METAL_FUNC float gated_delta_dot4(float4 a, float4 b) {
+  float dot = 0.0f;
+  dot += a.x * b.x;
+  dot += a.y * b.y;
+  dot += a.z * b.z;
+  dot += a.w * b.w;
+  return simd_sum(dot);
+}
+
+template <int Step, int QKStride, int VStride, int GateStride, typename InT>
+METAL_FUNC void gated_delta_decode_pair_step(
+    thread float4& state0,
+    thread float4& state1,
+    const device InT* q,
+    const device InT* k,
+    const device InT* v,
+    const device float* g,
+    const device float* beta,
+    device InT* y,
+    bool write) {
+  using InputVec = metal::vec<InT, 4>;
+  const auto key = float4(*reinterpret_cast<const device InputVec*>(
+      k + Step * QKStride));
+  const auto query = float4(*reinterpret_cast<const device InputVec*>(
+      q + Step * QKStride));
+  const float gate = g[Step * GateStride];
+  const float beta_t = beta[Step * GateStride];
+  const auto value = v + Step * VStride;
+  state0 *= gate;
+  state1 *= gate;
+  const float kv0 = gated_delta_dot4(state0, key);
+  const float kv1 = gated_delta_dot4(state1, key);
+  const float delta0 = (static_cast<float>(value[0]) - kv0) * beta_t;
+  const float delta1 = (static_cast<float>(value[1]) - kv1) * beta_t;
+  state0 += key * delta0;
+  state1 += key * delta1;
+  const float out0 = gated_delta_dot4(state0, query);
+  const float out1 = gated_delta_dot4(state1, query);
+  if (write) {
+    using OutputVec = metal::vec<InT, 2>;
+    *reinterpret_cast<device OutputVec*>(y + Step * VStride) =
+        OutputVec(static_cast<InT>(out0), static_cast<InT>(out1));
+  }
+}
+
+template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt, int Rows>
+METAL_FUNC void gated_delta_seq_rows(
+    const device InT* q,
+    const device InT* k,
+    const device InT* v,
+    const device float* state_in,
+    const device float* g,
+    const device float* beta,
+    device InT* y,
+    device float* state_out,
+    int T,
+    device float* state_cache,
+    uint3 pos) {
+  auto n = pos.z;
   auto b_idx = n / Hv;
   auto hv_idx = n % Hv;
   auto hk_idx = hv_idx / (Hv / Hk);
@@ -298,71 +339,138 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
   auto v_ = v + b_idx * T * Hv * Dv + hv_idx * Dv;
   y += b_idx * T * Hv * Dv + hv_idx * Dv;
 
-  auto dk_idx = thread_position_in_threadgroup.x;
-  auto dv_idx = thread_position_in_grid.y;
+  auto dk_idx = pos.x;
+  auto dv_idx = pos.y * Rows;
 
   // state_in, state_out: [B, Hv, Dv, Dk]
   auto i_state = state_in + (n * Dv + dv_idx) * Dk;
   auto o_state = state_out + (n * Dv + dv_idx) * Dk;
 
-  float state[n_per_t];
-  for (int i = 0; i < n_per_t; ++i) {
-    auto s_idx = n_per_t * dk_idx + i;
-    state[i] = static_cast<float>(i_state[s_idx]);
-  }
+  using StateVec = metal::vec<float, n_per_t>;
+  using InputVec = metal::vec<InT, n_per_t>;
 
-  // g: [B, T, Hv] or [B, T, Hv, Dk]
   auto g_ = g + (vectorized_g ? (b_idx * T * Hv * Dk) : (b_idx * T * Hv));
   auto beta_ = beta + b_idx * T * Hv;
 
-  // Checkpoint every Ckpt-th step rather than every step: at T = 4096 with
-  // B = 4, Hv = 32 a dense cache is 34 GB, which the backward's replay makes
-  // unnecessary.
-  const int n_ckpt = (T + Ckpt - 1) / Ckpt;
-  auto c_state_base = state_cache + n * n_ckpt * Dv * Dk + dv_idx * Dk;
-
-  for (int t = 0; t < T; ++t) {
-    // Stored before the decay, so slot t/Ckpt holds the state at *entry* to
-    // step t. The backward replays forward from here, so it must be the entry
-    // state and not the exit state.
-    if (save_state && (t % Ckpt) == 0) {
-      auto c_state = c_state_base + (t / Ckpt) * Dv * Dk;
+  if constexpr (Rows == 2) {
+    auto state0 = reinterpret_cast<const device float4*>(i_state)[dk_idx];
+    auto state1 = reinterpret_cast<const device float4*>(i_state + Dk)[dk_idx];
+    const auto q_lane = q_ + n_per_t * dk_idx;
+    const auto k_lane = k_ + n_per_t * dk_idx;
+    const auto v_pair = v_ + dv_idx;
+    const auto gate = g_ + hv_idx;
+    const auto beta_head = beta_ + hv_idx;
+    auto dst = y + dv_idx;
+    const bool write = dk_idx == 0;
+    gated_delta_decode_pair_step<0, Hk * Dk, Hv * Dv, Hv>(
+        state0, state1, q_lane, k_lane, v_pair, gate, beta_head, dst, write);
+    if (gated_delta_decode_steps >= 2) {
+      gated_delta_decode_pair_step<1, Hk * Dk, Hv * Dv, Hv>(
+          state0, state1, q_lane, k_lane, v_pair, gate, beta_head, dst, write);
+    }
+    if (gated_delta_decode_steps >= 3) {
+      gated_delta_decode_pair_step<2, Hk * Dk, Hv * Dv, Hv>(
+          state0, state1, q_lane, k_lane, v_pair, gate, beta_head, dst, write);
+    }
+    if (gated_delta_decode_steps >= 4) {
+      gated_delta_decode_pair_step<3, Hk * Dk, Hv * Dv, Hv>(
+          state0, state1, q_lane, k_lane, v_pair, gate, beta_head, dst, write);
+    }
+    reinterpret_cast<device float4*>(o_state)[dk_idx] = state0;
+    reinterpret_cast<device float4*>(o_state + Dk)[dk_idx] = state1;
+  } else {
+    StateVec state;
+    if (gated_delta_vector_load) {
+      state = reinterpret_cast<const device StateVec*>(i_state)[dk_idx];
+    } else {
+      MLX_MTL_PRAGMA_UNROLL
       for (int i = 0; i < n_per_t; ++i) {
-        c_state[n_per_t * dk_idx + i] = state[i];
+        state[i] = i_state[n_per_t * dk_idx + i];
       }
     }
 
-    float kv_mem = 0.0f;
-    for (int i = 0; i < n_per_t; ++i) {
-      auto s_idx = n_per_t * dk_idx + i;
-      auto g_idx = vectorized_g ? (hv_idx * Dk + s_idx) : hv_idx;
-      state[i] = state[i] * g_[g_idx];
-      kv_mem += state[i] * k_[s_idx];
-    }
-    kv_mem = simd_sum(kv_mem);
+    const int n_ckpt = (T + Ckpt - 1) / Ckpt;
+    for (int t = 0; t < T; ++t) {
+      StateVec key, query;
+      if (gated_delta_vector_load) {
+        key = StateVec(reinterpret_cast<const device InputVec*>(k_)[dk_idx]);
+        query = StateVec(reinterpret_cast<const device InputVec*>(q_)[dk_idx]);
+      } else {
+        MLX_MTL_PRAGMA_UNROLL
+        for (int i = 0; i < n_per_t; ++i) {
+          auto s_idx = n_per_t * dk_idx + i;
+          key[i] = static_cast<float>(k_[s_idx]);
+          query[i] = static_cast<float>(q_[s_idx]);
+        }
+      }
 
-    auto delta = (v_[dv_idx] - kv_mem) * beta_[hv_idx];
+      // The backward pass replays from the state before this step.
+      if (save_state && (t % Ckpt) == 0) {
+        auto c_state =
+            state_cache + ((n * n_ckpt + t / Ckpt) * Dv + dv_idx) * Dk;
+        for (int i = 0; i < n_per_t; ++i) {
+          c_state[n_per_t * dk_idx + i] = state[i];
+        }
+      }
 
-    float out = 0.0f;
-    for (int i = 0; i < n_per_t; ++i) {
-      auto s_idx = n_per_t * dk_idx + i;
-      state[i] = state[i] + k_[s_idx] * delta;
-      out += state[i] * q_[s_idx];
+      float kv_mem = 0.0f;
+      MLX_MTL_PRAGMA_UNROLL
+      for (int i = 0; i < n_per_t; ++i) {
+        auto s_idx = n_per_t * dk_idx + i;
+        auto g_idx = vectorized_g ? (hv_idx * Dk + s_idx) : hv_idx;
+        state[i] = state[i] * g_[g_idx];
+        kv_mem += state[i] * key[i];
+      }
+      kv_mem = simd_sum(kv_mem);
+
+      auto delta = (v_[dv_idx] - kv_mem) * beta_[hv_idx];
+      float out = 0.0f;
+      MLX_MTL_PRAGMA_UNROLL
+      for (int i = 0; i < n_per_t; ++i) {
+        state[i] = state[i] + key[i] * delta;
+        out += state[i] * query[i];
+      }
+      out = simd_sum(out);
+      if (dk_idx == 0) {
+        y[dv_idx] = static_cast<InT>(out);
+      }
+      q_ += Hk * Dk;
+      k_ += Hk * Dk;
+      v_ += Hv * Dv;
+      y += Hv * Dv;
+      g_ += vectorized_g ? (Hv * Dk) : Hv;
+      beta_ += Hv;
     }
-    out = simd_sum(out);
-    if (thread_index_in_simdgroup == 0) {
-      y[dv_idx] = static_cast<InT>(out);
+
+    if (gated_delta_vector_load) {
+      reinterpret_cast<device StateVec*>(o_state)[dk_idx] = state;
+    } else {
+      MLX_MTL_PRAGMA_UNROLL
+      for (int i = 0; i < n_per_t; ++i) {
+        o_state[n_per_t * dk_idx + i] = state[i];
+      }
     }
-    // Increment data pointers to next time step
-    q_ += Hk * Dk;
-    k_ += Hk * Dk;
-    v_ += Hv * Dv;
-    y += Hv * Dv;
-    g_ += vectorized_g ? (Hv * Dk) : Hv;
-    beta_ += Hv;
   }
-  for (int i = 0; i < n_per_t; ++i) {
-    auto s_idx = n_per_t * dk_idx + i;
-    o_state[s_idx] = static_cast<float>(state[i]);
+}
+
+template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
+[[kernel]] void gated_delta_seq(
+    const device InT* q [[buffer(0)]],
+    const device InT* k [[buffer(1)]],
+    const device InT* v [[buffer(2)]],
+    const device float* state_in [[buffer(3)]],
+    const device float* g [[buffer(4)]],
+    const device float* beta [[buffer(5)]],
+    device InT* y [[buffer(6)]],
+    device float* state_out [[buffer(7)]],
+    constant int& T [[buffer(8)]],
+    device float* state_cache [[buffer(9), function_constant(save_state)]],
+    uint3 pos [[thread_position_in_grid]]) {
+  if (gated_delta_decode_steps) {
+    gated_delta_seq_rows<InT, Dk, Dv, Hk, Hv, Ckpt, 2>(
+        q, k, v, state_in, g, beta, y, state_out, T, state_cache, pos);
+  } else {
+    gated_delta_seq_rows<InT, Dk, Dv, Hk, Hv, Ckpt, 1>(
+        q, k, v, state_in, g, beta, y, state_out, T, state_cache, pos);
   }
 }

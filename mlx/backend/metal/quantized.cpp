@@ -1,5 +1,7 @@
 // Copyright © 2023-2026 Apple Inc.
 
+#include <tuple>
+
 #include "mlx/backend/common/quantized.h"
 #include "mlx/backend/common/broadcasting.h"
 #include "mlx/backend/common/compiled.h"
@@ -150,6 +152,30 @@ inline int get_qmv_batch_limit(int D, int O, metal::Device& d) {
 //   pack_factor<bits, 32>() * (bits == 2 ? 1 : 2) * SIMD_SIZE
 inline int qmv_fast_k_alignment(int bits) {
   return get_pack_factor(bits, 32) * (bits == 2 ? 1 : 2) * 32;
+}
+
+bool use_mxfp8_qmv_coalesced(
+    const array& x,
+    const array& w,
+    const array& scales,
+    int K,
+    metal::Device& d) {
+  return d.get_architecture_gen() == 17 && d.get_architecture().back() == 'd' &&
+      K >= 256 && K % 128 == 0 && x.offset() % (4 * x.itemsize()) == 0 &&
+      x.flags().row_contiguous && w.flags().row_contiguous &&
+      scales.flags().row_contiguous;
+}
+
+void dispatch_mxfp8_qmv(
+    CommandEncoder& encoder,
+    int N,
+    int rows_per_simd,
+    int B) {
+  constexpr int simds = 8;
+  const int tile_n = rows_per_simd * simds;
+  const int tiles = N / tile_n + ceildiv(N % tile_n, simds);
+  encoder.dispatch_threadgroups(
+      MTL::Size(tiles, 1, B), MTL::Size(32 * simds, 1, 1));
 }
 
 inline int add_strides_and_shapes(
@@ -402,6 +428,37 @@ array quantize_dequantize_input(
 }
 
 } // namespace
+
+void mxfp8_qmv_coalesced(
+    const array& x,
+    const array& w,
+    const array& scales,
+    array& out,
+    int M,
+    int N,
+    int K,
+    metal::Device& d,
+    const Stream& s) {
+  // Keep the accumulators for wide decode in a single output row per SIMD.
+  const int rn = M > 4 || N <= 512 ? 1 : (N >= 4096 ? 4 : 2);
+  const auto type = get_type_string(x.dtype());
+  std::string name;
+  concatenate(name, "mxfp8_qmv_coalesced_", type, "_m_", M, "_rn_", rn);
+  auto kernel = get_quantized_kernel(
+      d,
+      name,
+      get_template_definition(name, "mxfp8_qmv_coalesced", type, M, rn),
+      "mxfp8");
+  auto& encoder = metal::get_command_encoder(s);
+  encoder.set_compute_pipeline_state(kernel);
+  encoder.set_input_array(w, 0);
+  encoder.set_input_array(scales, 1);
+  encoder.set_input_array(x, 2);
+  encoder.set_output_array(out, 3);
+  encoder.set_bytes(K, 4);
+  encoder.set_bytes(N, 5);
+  dispatch_mxfp8_qmv(encoder, N, rn, 1);
+}
 
 void qmv_quad(
     const array& x,
@@ -987,6 +1044,34 @@ bool use_qmm_t_nax_staged(
       (x.dtype() == float16 || x.dtype() == bfloat16) && (x.offset() % 8 == 0);
 }
 
+bool use_mxfp8_short_qmm_nax(const array& x, int M, int N, int K) {
+  return M >= 16 && M < 256 && K % 64 == 0 && x.flags().row_contiguous &&
+      use_qmm_t_nax_staged(x, true, N % 64 == 0, false) &&
+      metal::is_nax_available();
+}
+
+int qmm_nax_target_groups() {
+  const int cores = metal::gpu_core_count();
+  return 2 * (cores > 0 ? cores : 64);
+}
+
+std::pair<int, int> mxfp8_qmm_nax_tiles(int M, int N, int B) {
+  if (M == 16) {
+    return {16, 32};
+  }
+  const int target = qmm_nax_target_groups();
+  const int64_t tiles = static_cast<int64_t>(N / 64) * B;
+  const int64_t large_tiles = ceildiv(M, 64) * tiles;
+  if (M > 128 || (M > 32 && large_tiles >= target)) {
+    return {64, 64};
+  }
+  // Narrow N first, so each weight tile can serve all 64 activation rows.
+  if (M > 32 && large_tiles * 2 >= target) {
+    return {64, 32};
+  }
+  return {32, ceildiv(M, 32) * tiles < target ? 32 : 64};
+}
+
 void qmm_nax(
     const array& x,
     const array& w,
@@ -1016,9 +1101,13 @@ void qmm_nax(
 
   bool aligned_n = transpose && (N % bn == 0);
   if (use_qmm_t_nax_staged(x, transpose, aligned_n, global_scale.has_value())) {
-    wm = 4;
+    if (mode == "mxfp8" && use_mxfp8_short_qmm_nax(x, M, N, K)) {
+      std::tie(bm, bn) = mxfp8_qmm_nax_tiles(M, N, B);
+    } else {
+      bm = 64;
+    }
+    wm = bm / 16;
     wn = 1;
-    bm = 64;
     // A flat threadgroup runs the 16-row schedule faster than (32, 1, wm).
     group_dims = MTL::Size(32 * wm, 1, 1);
   }
@@ -1350,6 +1439,20 @@ int qmm_nax_k_partitions(int M, int N, int K, int group_size) {
   return split_k;
 }
 
+int mxfp8_qmm_nax_k_partitions(int M, int N, int K, int bm, int bn) {
+  if (K <= 512) {
+    return 1;
+  }
+  const int64_t tiles = static_cast<int64_t>(ceildiv(M, bm)) * (N / bn);
+  const int target = qmm_nax_target_groups();
+  int split_k = 1;
+  while (split_k < 8 && tiles * split_k < target && K % (128 * split_k) == 0 &&
+         K / (2 * split_k) >= 256) {
+    split_k *= 2;
+  }
+  return split_k;
+}
+
 void qmm_splitk_nax(
     const array& x,
     const array& w,
@@ -1380,15 +1483,23 @@ void qmm_splitk_nax(
   int wn = 2;
   MTL::Size group_dims(32, wn, wm);
 
-  if (use_qmm_t_nax_staged(x, true, true, false)) {
-    bm = 64;
-    wm = 4;
+  const bool staged = use_qmm_t_nax_staged(x, true, true, false);
+  const bool mxfp8_staged =
+      mode == "mxfp8" && use_mxfp8_short_qmm_nax(x, M, N, K);
+  if (staged) {
+    if (mxfp8_staged) {
+      std::tie(bm, bn) = mxfp8_qmm_nax_tiles(M, N, 1);
+    } else {
+      bm = 64;
+    }
+    wm = bm / 16;
     wn = 1;
     // A flat threadgroup runs the 16-row schedule faster than (32, 1, wm).
     group_dims = MTL::Size(32 * wm, 1, 1);
   }
 
-  int split_k = qmm_nax_k_partitions(M, N, K, group_size);
+  int split_k = mxfp8_staged ? mxfp8_qmm_nax_k_partitions(M, N, K, bm, bn)
+                             : qmm_nax_k_partitions(M, N, K, group_size);
   if (split_k == 1) {
     return qmm_nax(
         x,
@@ -1498,8 +1609,9 @@ void qmm_splitk(
     metal::Device& d,
     const Stream& s,
     const std::string& mode) {
-  // The split-K NAX route.
-  if (use_qmm_nax_splitk(x, M, N, K, group_size)) {
+  const bool mxfp8_staged =
+      mode == "mxfp8" && use_mxfp8_short_qmm_nax(x, M, N, K);
+  if (mxfp8_staged || use_qmm_nax_splitk(x, M, N, K, group_size)) {
     return qmm_splitk_nax(
         x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
   }
@@ -1725,6 +1837,46 @@ void gather_qmm(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
+void mxfp8_gather_qmv_coalesced(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& lhs_indices,
+    const array& rhs_indices,
+    array& out,
+    int N,
+    int K,
+    int B,
+    metal::Device& d,
+    const Stream& s) {
+  constexpr int rn = 4;
+  const auto type = get_type_string(x.dtype());
+  std::string name;
+  concatenate(name, "mxfp8_gather_qmv_coalesced_", type, "_rn_", rn);
+  auto kernel = get_quantized_kernel(
+      d,
+      name,
+      get_template_definition(name, "mxfp8_gather_qmv_coalesced", type, rn),
+      "mxfp8");
+  auto [shape, strides] =
+      collapse_contiguous_dims(lhs_indices.shape(), lhs_indices.strides());
+  const int ndims = shape.size();
+  auto& encoder = metal::get_command_encoder(s);
+  encoder.set_compute_pipeline_state(kernel);
+  encoder.set_input_array(w, 0);
+  encoder.set_input_array(scales, 1);
+  encoder.set_input_array(x, 2);
+  encoder.set_input_array(lhs_indices, 3);
+  encoder.set_input_array(rhs_indices, 4);
+  encoder.set_output_array(out, 5);
+  encoder.set_bytes(K, 6);
+  encoder.set_bytes(N, 7);
+  encoder.set_bytes(ndims, 8);
+  encoder.set_vector_bytes(shape, 9);
+  encoder.set_vector_bytes(strides, 10);
+  dispatch_mxfp8_qmv(encoder, N, rn, B);
+}
+
 void gather_qmv(
     const array& x,
     const array& w,
@@ -1923,6 +2075,54 @@ void gather_qmm_rhs_nax(
 
   const bool align_N = (N % bn) == 0;
   const bool align_K = (K % bk) == 0;
+  const int grid_rows = std::min<size_t>(M, ceildiv(M, bm) + E - 1);
+  if (mode == "mxfp8" && transpose && align_N && align_K && E <= 256 &&
+      M / E >= 16 && (x.dtype() == bfloat16 || x.dtype() == float16) &&
+      d.get_architecture_gen() == 17 && d.get_architecture().back() == 'd') {
+    auto& encoder = metal::get_command_encoder(s);
+    array tiles({grid_rows, 4}, int32, nullptr, {});
+    tiles.set_data(allocator::malloc(tiles.nbytes()));
+    encoder.add_temporary(tiles);
+
+    auto tiles_name = "mxfp8_gather_qmm_rhs_tiles_bm_" + std::to_string(bm);
+    auto tiles_kernel = get_qmm_nax_kernel(
+        d,
+        tiles_name,
+        get_template_definition(tiles_name, "fp_gather_qmm_rhs_tiles", bm),
+        mode);
+    encoder.set_compute_pipeline_state(tiles_kernel);
+    encoder.set_input_array(indices, 0);
+    encoder.set_output_array(tiles, 1);
+    encoder.set_bytes(M, 2);
+    encoder.set_bytes(E, 3);
+    encoder.set_bytes(grid_rows, 4);
+    encoder.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+
+    auto type_string = get_type_string(x.dtype());
+    std::string staged_name;
+    concatenate(
+        staged_name, "mxfp8_gather_qmm_rhs_staged_", type_string, "_bm_", bm);
+    auto staged_kernel = get_qmm_nax_kernel_wrapped(
+        d,
+        staged_name,
+        "gather_qmm_rhs_staged",
+        mode,
+        type_string,
+        group_size,
+        bits,
+        bm);
+    encoder.set_compute_pipeline_state(staged_kernel);
+    encoder.set_input_array(x, 0);
+    encoder.set_input_array(w, 1);
+    encoder.set_input_array(scales, 2);
+    encoder.set_input_array(tiles, 4);
+    encoder.set_output_array(out, 5);
+    encoder.set_bytes(N, 7);
+    encoder.set_bytes(K, 8);
+    encoder.dispatch_threadgroups(
+        MTL::Size(N / bn, grid_rows, 1), MTL::Size(32, wn, wm));
+    return;
+  }
 
   // Make the kernel name
   std::string kname;
@@ -1982,8 +2182,7 @@ void gather_qmm_rhs_nax(
   compute_encoder.set_compute_pipeline_state(kernel);
 
   MTL::Size group_dims(32, wn, wm);
-  MTL::Size grid_dims(
-      (N + bn - 1) / bn, std::min(M, (M + bm - 1) / bm + E - 1), 1);
+  MTL::Size grid_dims(ceildiv(N, bn), grid_rows, 1);
 
   compute_encoder.set_input_array(x, 0);
   compute_encoder.set_input_array(w, 1);
@@ -2222,6 +2421,19 @@ void dispatch_qmm_t(
   int vector_limit = get_qmv_batch_limit(K, N, d);
   auto mode = quantization_mode_to_string(qmode);
 
+  if (qmode == QuantizationMode::Mxfp8 && non_batched && M <= 8 &&
+      use_mxfp8_qmv_coalesced(x, w, scales, K, d)) {
+    mxfp8_qmv_coalesced(x, w, scales, out, M, N, K, d, s);
+    return;
+  }
+
+  if (qmode == QuantizationMode::Mxfp8 && non_batched && M < vector_limit &&
+      use_mxfp8_short_qmm_nax(x, M, N, K)) {
+    qmm_splitk_nax(
+        x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
+    return;
+  }
+
   // For few rows use qmv_mma when N/K is large enough.
   if (non_batched && (M <= 16) &&
       use_qmv_mma(x, w, scales, qmode, group_size, bits, M, N, K, d)) {
@@ -2435,12 +2647,20 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         transpose_,
         group_size_,
         bits_,
-        x.size() / K,
+        B,
         N,
         K,
         d,
         s,
         mode);
+    return;
+  }
+
+  if (mode_ == QuantizationMode::Mxfp8 && transpose_ && M == 1 && B <= 32 &&
+      rhs_indices.flags().row_contiguous &&
+      use_mxfp8_qmv_coalesced(x, w, scales, K, d)) {
+    mxfp8_gather_qmv_coalesced(
+        x, w, scales, lhs_indices, rhs_indices, out, N, K, B, d, s);
     return;
   }
 

@@ -1440,8 +1440,7 @@ inline std::optional<GemvWideConfig> gemv_wide_config(
       mat_ld % 4 == 0 && vec_ld % 4 == 0 && all_aligned(mat_batch_stride, 4) &&
       all_aligned(vec_batch_stride, 4);
 
-  // Wide amortizes one matrix stream over several vectors; M == 1 has
-  // nothing to amortize and stays with gemv.
+  // The generic wide path amortizes one matrix stream over several vectors.
   if (M <= 1 || N <= 1 || K % 4 != 0 ||
       (out.dtype() != float16 && out.dtype() != bfloat16) || !vec4_aligned) {
     return std::nullopt;
@@ -1499,24 +1498,67 @@ bool gemv_wide(
       in_vec.offset(),
       mat_batch_stride,
       vec_batch_stride);
+  int vector_rows = 0;
+  int split_k = 1;
+  if (d.get_architecture_gen() == 17 && d.get_architecture().back() == 'd' &&
+      out.dtype() == bfloat16 && batch_size_out == 1 && M >= 1 && M <= 4 &&
+      N > 1 && K % 128 == 0 && mat_ld % 4 == 0 && vec_ld % 4 == 0 &&
+      mat.offset() % 8 == 0 && in_vec.offset() % 8 == 0) {
+    bool long_projection = K >= 4096 && N > 512 && N <= 2048;
+    if (N > 2048 && K > 1024) {
+      vector_rows = 4;
+    } else if (N > 2048 || long_projection) {
+      vector_rows = 2;
+    } else {
+      vector_rows = 1;
+    }
+    // Keep short projections in one dispatch. For narrow, long K, target
+    // enough groups to fill the device without making each split too small.
+    if (long_projection || (N < 512 && K >= 2048)) {
+      int tile_count = ceildiv(N, 8 * vector_rows);
+      int target_groups = long_projection ? 512 : 128;
+      int min_k = N <= 32 ? 128 : 512;
+      int target_splits = ceildiv(target_groups, tile_count);
+      split_k = std::min(target_splits, K / min_k);
+    }
+    plan = GemvWideConfig{M, 32, 1};
+  }
   if (!plan) {
     return false;
   }
 
   const bool has_batch = batch_shape.size() != 1;
   const bool do_axpby = bias != nullptr;
+  const bool split = split_k > 1;
+  const bool n_aligned = vector_rows > 0 && N % (8 * vector_rows) == 0;
+  const bool vec8 = vector_rows == 4 && K % 256 == 0 && mat_ld % 8 == 0 &&
+      vec_ld % 8 == 0 && mat.offset() % 16 == 0 && in_vec.offset() % 16 == 0;
   int batch_ndim = batch_shape.size();
 
   MTL::Size group_dims(32, plan->k_lanes / 8, 1);
-  MTL::Size grid_dims(plan->grid_x, (N + 3) / 4, batch_size_out);
+  MTL::Size grid_dims(plan->grid_x, ceildiv(N, 4), batch_size_out);
+  if (vector_rows > 0) {
+    group_dims = MTL::Size(256, 1, 1);
+    grid_dims = MTL::Size(ceildiv(N, 8 * vector_rows), split_k, 1);
+  }
 
   std::string base_name = gemv_wide_kernel_name("gemv_wide_", out, *plan);
   std::ostringstream hash_name;
   hash_name << base_name << "_nc" << has_batch << "_axpby" << do_axpby;
+  if (vector_rows > 0) {
+    hash_name << "_rows" << vector_rows << "_split" << split << "_align_n"
+              << n_aligned << "_vec8" << vec8;
+  }
   metal::MTLFCList func_consts = {
       {&has_batch, MTL::DataType::DataTypeBool, 0},
       {&do_axpby, MTL::DataType::DataTypeBool, 1},
   };
+  if (out.dtype() == bfloat16 && plan->k_lanes == 32 && plan->vecs_per_tg <= 4) {
+    func_consts.emplace_back(&vector_rows, MTL::DataType::DataTypeInt, 2);
+    func_consts.emplace_back(&split, MTL::DataType::DataTypeBool, 3);
+    func_consts.emplace_back(&n_aligned, MTL::DataType::DataTypeBool, 4);
+    func_consts.emplace_back(&vec8, MTL::DataType::DataTypeBool, 5);
+  }
 
   auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = get_gemv_wide_kernel(
@@ -1531,7 +1573,14 @@ bool gemv_wide(
 
   compute_encoder.set_input_array(mat, 0);
   compute_encoder.set_input_array(in_vec, 1);
-  compute_encoder.set_output_array(out, 3);
+  if (split) {
+    auto& partial = copies.emplace_back(
+        Shape{split_k, M, N}, float32, nullptr, std::vector<array>{});
+    partial.set_data(allocator::malloc(partial.nbytes()));
+    compute_encoder.set_output_array(partial, 3);
+  } else {
+    compute_encoder.set_output_array(out, 3);
+  }
   compute_encoder.set_bytes(K, 4);
   compute_encoder.set_bytes(N, 5);
   compute_encoder.set_bytes(M, 6);
@@ -1542,18 +1591,43 @@ bool gemv_wide(
   compute_encoder.set_vector_bytes(vec_batch_stride, 13);
   compute_encoder.set_vector_bytes(mat_batch_stride, 14);
 
+  int bias_ld = 0;
+  int bias_fd = 0;
   if (do_axpby) {
     compute_encoder.set_input_array(*bias, 2);
     compute_encoder.set_bytes(alpha, 9);
     compute_encoder.set_bytes(beta, 10);
     compute_encoder.set_vector_bytes(*bias_batch_stride, 15);
-    int bias_ld = bias->strides()[bias->ndim() - 2];
-    int bias_fd = bias->strides()[bias->ndim() - 1];
+    bias_ld = bias->strides()[bias->ndim() - 2];
+    bias_fd = bias->strides()[bias->ndim() - 1];
     compute_encoder.set_bytes(bias_ld, 16);
     compute_encoder.set_bytes(bias_fd, 17);
   }
 
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+  if (split) {
+    const auto& partial = copies.back();
+    std::string accum_name = "steel_gemm_splitk_accum_bfloat16_float32";
+    if (do_axpby) {
+      accum_name += "_axbpy";
+    }
+    auto accum_kernel =
+        get_steel_gemm_splitk_accum_kernel(d, accum_name, partial, out, do_axpby);
+    compute_encoder.set_compute_pipeline_state(accum_kernel);
+    compute_encoder.set_input_array(partial, 0);
+    compute_encoder.set_output_array(out, 1);
+    compute_encoder.set_bytes(split_k, 2);
+    compute_encoder.set_bytes(M * N, 3);
+    compute_encoder.set_bytes(N, 4);
+    if (do_axpby) {
+      compute_encoder.set_input_array(*bias, 5);
+      compute_encoder.set_bytes(bias_ld, 6);
+      compute_encoder.set_bytes(bias_fd, 7);
+      compute_encoder.set_bytes(alpha, 8);
+      compute_encoder.set_bytes(beta, 9);
+    }
+    compute_encoder.dispatch_threads(MTL::Size(N, M, 1), get_block_dims(N, M, 1));
+  }
   compute_encoder.add_temporaries(std::move(copies));
   return true;
 }

@@ -16,6 +16,7 @@ typedef mlx::steel::NAXTile<float, 1, 1> _M16x16;
 typedef mlx::steel::NAXTile<float, 1, 2> _M16x32;
 
 // NAX MACROS
+#define NAX_TYPE(TILE) metal::remove_reference_t<decltype(TILE)>
 #define AT_NAX(TILE, IDX) TILE.elems()[IDX]
 
 // out = a - b
@@ -151,7 +152,7 @@ METAL_FUNC void row_sum(thread float* dst, const thread T& tile) {
 #define SUB_NAX(TILE0, TILE1, TILE2)                                \
   {                                                                 \
     STEEL_PRAGMA_UNROLL                                             \
-    for (short _i = 0; _i < decltype(TILE0)::kElemsPerTile; _i++) { \
+    for (short _i = 0; _i < NAX_TYPE(TILE0)::kElemsPerTile; _i++) { \
       AT_NAX(TILE0, _i) = AT_NAX(TILE1, _i) - AT_NAX(TILE2, _i);    \
     }                                                               \
   }
@@ -202,7 +203,7 @@ METAL_FUNC void row_sum(thread float* dst, const thread T& tile) {
 #define SCALE_BETA_NAX(TILE0, BETA2)                                \
   {                                                                 \
     STEEL_PRAGMA_UNROLL                                             \
-    for (short _i = 0; _i < decltype(TILE0)::kElemsPerTile; _i++) { \
+    for (short _i = 0; _i < NAX_TYPE(TILE0)::kElemsPerTile; _i++) { \
       const short _w = _i % mlx::steel::BaseNAXFrag::kElemsPerFrag; \
       AT_NAX(TILE0, _i) *= (BETA2)[_w >> 2];                        \
     }                                                               \
@@ -421,9 +422,9 @@ METAL_FUNC static constexpr void mman(
 
 #define MM16x16x16(C, CO, A, TA, AO, B, TB, BO)              \
   mlx::steel::mma<                                           \
-      typename decltype(C)::elem_type,                       \
-      typename decltype(A)::elem_type,                       \
-      typename decltype(B)::elem_type,                       \
+      typename NAX_TYPE(C)::elem_type,                       \
+      typename NAX_TYPE(A)::elem_type,                       \
+      typename NAX_TYPE(B)::elem_type,                       \
       TA,                                                    \
       TB,                                                    \
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply>( \
@@ -435,9 +436,9 @@ METAL_FUNC static constexpr void mman(
 
 #define MMA16x16x16(C, CO, A, TA, AO, B, TB, BO)                        \
   mlx::steel::mma<                                                      \
-      typename decltype(C)::elem_type,                                  \
-      typename decltype(A)::elem_type,                                  \
-      typename decltype(B)::elem_type,                                  \
+      typename NAX_TYPE(C)::elem_type,                                  \
+      typename NAX_TYPE(A)::elem_type,                                  \
+      typename NAX_TYPE(B)::elem_type,                                  \
       TA,                                                               \
       TB,                                                               \
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate>( \
@@ -449,9 +450,9 @@ METAL_FUNC static constexpr void mman(
 
 #define MMA16x16x32(C, CO, A, TA, AO, B, TB, BO)                        \
   mlx::steel::mma<                                                      \
-      typename decltype(C)::elem_type,                                  \
-      typename decltype(A)::elem_type,                                  \
-      typename decltype(B)::elem_type,                                  \
+      typename NAX_TYPE(C)::elem_type,                                  \
+      typename NAX_TYPE(A)::elem_type,                                  \
+      typename NAX_TYPE(B)::elem_type,                                  \
       TA,                                                               \
       TB,                                                               \
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate>( \
@@ -481,9 +482,9 @@ METAL_FUNC static constexpr void mman(
 
 #define MMA16x32x16(C, CO, A, TA, AO, B, TB, BO)                        \
   mlx::steel::mman<                                                     \
-      typename decltype(C)::elem_type,                                  \
-      typename decltype(A)::elem_type,                                  \
-      typename decltype(B)::elem_type,                                  \
+      typename NAX_TYPE(C)::elem_type,                                  \
+      typename NAX_TYPE(A)::elem_type,                                  \
+      typename NAX_TYPE(B)::elem_type,                                  \
       TA,                                                               \
       TB,                                                               \
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate>( \

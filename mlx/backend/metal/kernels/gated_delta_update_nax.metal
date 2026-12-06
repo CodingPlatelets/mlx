@@ -34,3 +34,4 @@ using namespace metal;
 instantiate_gated_delta(float);
 instantiate_gated_delta(bfloat16_t);
 instantiate_gated_delta(float16_t);
+instantiate_gated_delta_update_fused_nax(bfloat16_t, 128, 128, 16, 32, 32, 1);

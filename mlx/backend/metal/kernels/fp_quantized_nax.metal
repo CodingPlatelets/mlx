@@ -55,6 +55,17 @@
   instantiate_qmm(qmm_t_nax, type, mode, group_size, bits, 0, 1, 1, 64, 64, 4, 1)     \
   instantiate_qmm(qmm_t_nax_splitk, type, mode, group_size, bits, 0, 1, 0, 64, 64, 4, 1)
 
+#define instantiate_mxfp8_qmm_short_tile(type, bm, bn, wm) \
+  instantiate_qmm(qmm_t_nax, type, mxfp8, 32, 8, 0, 1, 0, bm, bn, wm, 1) \
+  instantiate_qmm(qmm_t_nax, type, mxfp8, 32, 8, 0, 1, 1, bm, bn, wm, 1) \
+  instantiate_qmm(qmm_t_nax_splitk, type, mxfp8, 32, 8, 0, 1, 0, bm, bn, wm, 1)
+
+#define instantiate_mxfp8_qmm_short(type) \
+  instantiate_mxfp8_qmm_short_tile(type, 16, 32, 1) \
+  instantiate_mxfp8_qmm_short_tile(type, 32, 32, 2) \
+  instantiate_mxfp8_qmm_short_tile(type, 32, 64, 2) \
+  instantiate_mxfp8_qmm_short_tile(type, 64, 32, 4)
+
 ///////////////////////////////////////////////////////////////////////////////
 // fp_gather_qmm_rhs_nax
 ///////////////////////////////////////////////////////////////////////////////
@@ -79,6 +90,18 @@
   instantiate_grouped_qmm(gather_qmm_rhs_nax, type, mode, group_size, bits, has_global_scale, 0, 64, 64) \
   instantiate_grouped_qmm(gather_qmm_rhs_nax, type, mode, group_size, bits, has_global_scale, 1, 32, 64) \
   instantiate_grouped_qmm(gather_qmm_rhs_nax, type, mode, group_size, bits, has_global_scale, 1, 64, 64)
+
+#define instantiate_mxfp8_grouped_staged(type, bm) \
+  instantiate_kernel(                           \
+      "mxfp8_gather_qmm_rhs_staged_" #type "_bm_" #bm, \
+      fp_gather_qmm_rhs_staged, type, 32, 8, bm)
+
+instantiate_kernel("mxfp8_gather_qmm_rhs_tiles_bm_32", fp_gather_qmm_rhs_tiles, 32)
+instantiate_kernel("mxfp8_gather_qmm_rhs_tiles_bm_64", fp_gather_qmm_rhs_tiles, 64)
+instantiate_mxfp8_grouped_staged(float16_t, 32)
+instantiate_mxfp8_grouped_staged(float16_t, 64)
+instantiate_mxfp8_grouped_staged(bfloat16_t, 32)
+instantiate_mxfp8_grouped_staged(bfloat16_t, 64)
 
 ///////////////////////////////////////////////////////////////////////////////
 // fp_qmv_nax
@@ -128,4 +151,6 @@ instantiate_quantized_all_types(nvfp4, 16, 4, 1)
 instantiate_quantized_all_types_missing_global_scale(mxfp4, 32, 4)
 instantiate_quantized_all_types_missing_global_scale(mxfp8, 32, 8)
 instantiate_quantized_all_types_missing_global_scale(nvfp4, 16, 4)
+instantiate_mxfp8_qmm_short(float16_t)
+instantiate_mxfp8_qmm_short(bfloat16_t)
 // clang-format on

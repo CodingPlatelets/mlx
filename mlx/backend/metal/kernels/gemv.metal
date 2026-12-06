@@ -113,8 +113,6 @@ instantiate_gemv_t_bs_blocks(float16, half);
 instantiate_gemv_t_bs_blocks(bfloat16, bfloat16_t);
 instantiate_gemv_t_bs_blocks(complex64, complex64_t); // clang-format on
 
-// Batch addressing and axpby are function constants. M == 1 stays with
-// gemv, so tiles start at two vectors.
 // clang-format off
 #define instantiate_gemv_wide_helper(name, itype, nv, kl) \
   instantiate_kernel(                                    \
@@ -130,6 +128,7 @@ instantiate_gemv_t_bs_blocks(complex64, complex64_t); // clang-format on
 instantiate_gemv_wide(float16, half, 16);
 instantiate_gemv_wide(bfloat16, bfloat16_t, 16);
 instantiate_gemv_wide(float16, half, 32);
+instantiate_gemv_wide_helper(bfloat16, bfloat16_t, 1, 32);
 instantiate_gemv_wide(bfloat16, bfloat16_t, 32);
 
 // clang-format off

@@ -773,6 +773,10 @@ template <
 
 constant bool gemv_wide_has_batch [[function_constant(0)]];
 constant bool gemv_wide_do_axpby [[function_constant(1)]];
+constant int gemv_wide_vector_rows [[function_constant(2)]];
+constant bool gemv_wide_split_k [[function_constant(3)]];
+constant bool gemv_wide_n_aligned [[function_constant(4)]];
+constant bool gemv_wide_vec8 [[function_constant(5)]];
 
 // out[M, N] = x[M, K] @ mat[N, K]^T for small M: each threadgroup streams a
 // block of matrix rows once and applies it to vecs_per_tg input vectors, so
@@ -898,12 +902,201 @@ struct GemvWide {
   }
 };
 
+// Use constant tile indices so AIR can keep the sums in registers.
+template <typename T, int M, int Rows, int Width>
+struct GemvWideVectorOps {
+  struct Float8 {
+    float4 lo;
+    float4 hi;
+  };
+  using Vec = metal::conditional_t<Width == 8, uint4, vec<T, 4>>;
+  using Values = metal::conditional_t<Width == 8, Float8, float4>;
+  using Weight = const device Vec*;
+  using RowSums = float[M];
+
+  static __attribute__((always_inline)) METAL_FUNC Values unpack(Vec packed) {
+    if constexpr (Width == 8) {
+      return {float4(as_type<vec<T, 4>>(packed.xy)),
+              float4(as_type<vec<T, 4>>(packed.zw))};
+    } else {
+      return float4(packed);
+    }
+  }
+
+  static __attribute__((always_inline)) METAL_FUNC float dot_values(
+      Values w,
+      Values x) {
+    if constexpr (Width == 8) {
+      return dot(w.lo, x.lo) + dot(w.hi, x.hi);
+    } else {
+      return dot(w, x);
+    }
+  }
+
+  template <int R = 0>
+  static __attribute__((always_inline)) METAL_FUNC void prepare(
+      const device T* mat,
+      int matrix_ld,
+      uint row0,
+      uint N,
+      thread Weight* weights,
+      thread bool* valid) {
+    const uint row = row0 + R;
+    valid[R] = gemv_wide_n_aligned || row < N;
+    weights[R] = valid[R]
+        ? reinterpret_cast<const device Vec*>(mat + int64_t(row) * matrix_ld)
+        : nullptr;
+    if constexpr (R + 1 < Rows) {
+      prepare<R + 1>(mat, matrix_ld, row0, N, weights, valid);
+    }
+  }
+
+  template <int V = 0>
+  static __attribute__((always_inline)) METAL_FUNC void load_vectors(
+      const device Vec* vectors,
+      int stride,
+      uint k,
+      thread Values* xv) {
+    xv[V] = unpack(vectors[int64_t(V) * stride + k]);
+    if constexpr (V + 1 < M) {
+      load_vectors<V + 1>(vectors, stride, k, xv);
+    }
+  }
+
+  template <int V = 0>
+  static __attribute__((always_inline)) METAL_FUNC void accumulate_row(
+      Values wv,
+      const thread Values* xv,
+      thread float* row_sums) {
+    row_sums[V] += dot_values(wv, xv[V]);
+    if constexpr (V + 1 < M) {
+      accumulate_row<V + 1>(wv, xv, row_sums);
+    }
+  }
+
+  template <int R = 0>
+  static __attribute__((always_inline)) METAL_FUNC void accumulate(
+      uint k,
+      const thread Values* xv,
+      const thread Weight* weights,
+      const thread bool* valid,
+      thread RowSums* sums) {
+    if (valid[R]) {
+      accumulate_row(unpack(weights[R][k]), xv, sums[R]);
+    }
+    if constexpr (R + 1 < Rows) {
+      accumulate<R + 1>(k, xv, weights, valid, sums);
+    }
+  }
+
+  template <int I = 0>
+  static __attribute__((always_inline)) METAL_FUNC void reduce(
+      thread RowSums* sums) {
+    constexpr int r = I / M;
+    constexpr int v = I % M;
+    sums[r][v] = simd_sum(sums[r][v]);
+    if constexpr (I + 1 < Rows * M) {
+      reduce<I + 1>(sums);
+    }
+  }
+
+  template <int I = 0>
+  static __attribute__((always_inline)) METAL_FUNC void store(
+      const thread RowSums* sums,
+      const thread bool* valid,
+      device void* output,
+      const device T* bias,
+      float alpha,
+      float beta,
+      int bias_ld,
+      int bias_fd,
+      uint row0,
+      int N,
+      uint split) {
+    constexpr int r = I / M;
+    constexpr int v = I % M;
+    if (valid[r]) {
+      const uint row = row0 + r;
+      const int64_t idx = int64_t(v) * N + row;
+      if (gemv_wide_split_k) {
+        auto partial_output = static_cast<device float*>(output);
+        partial_output[int64_t(split) * M * N + idx] = sums[r][v];
+      } else {
+        float value = sums[r][v];
+        if (gemv_wide_do_axpby) {
+          value = alpha * value +
+              beta * float(bias[int64_t(v) * bias_ld + int64_t(row) * bias_fd]);
+        }
+        static_cast<device T*>(output)[idx] = static_cast<T>(value);
+      }
+    }
+    if constexpr (I + 1 < Rows * M) {
+      store<I + 1>(
+          sums, valid, output, bias, alpha, beta, bias_ld, bias_fd, row0, N,
+          split);
+    }
+  }
+};
+
+template <typename T, int M, int Rows, int Width = 4>
+METAL_FUNC void gemv_wide_vectorized(
+    const device T* mat,
+    const device T* x,
+    const device T* bias,
+    device void* output,
+    int K,
+    int N,
+    int matrix_ld,
+    int vector_ld,
+    float alpha,
+    float beta,
+    int bias_ld,
+    int bias_fd,
+    uint3 tid,
+    uint3 tgpg,
+    uint simd_gid,
+    uint simd_lid) {
+  constexpr uint lanes = 32;
+  constexpr uint group_simds = 8;
+  const uint row0 = (tid.x * group_simds + simd_gid) * Rows;
+  if (!gemv_wide_n_aligned && row0 >= uint(N)) {
+    return;
+  }
+
+  uint begin = 0;
+  uint end = K / Width;
+  if (gemv_wide_split_k) {
+    const uint blocks = end / lanes;
+    const uint blocks_per_split = blocks / tgpg.y;
+    const uint extra = blocks % tgpg.y;
+    begin = (tid.y * blocks_per_split + min(tid.y, extra)) * lanes;
+    end = begin + (blocks_per_split + (tid.y < extra)) * lanes;
+  }
+  using Ops = GemvWideVectorOps<T, M, Rows, Width>;
+  using Vec = typename Ops::Vec;
+  const device Vec* vectors = reinterpret_cast<const device Vec*>(x);
+  typename Ops::Weight weights[Rows];
+  bool valid[Rows];
+  float sums[Rows][M] = {};
+  Ops::prepare(mat, matrix_ld, row0, N, weights, valid);
+  for (uint k = begin + simd_lid; k < end; k += lanes) {
+    typename Ops::Values xv[M];
+    Ops::load_vectors(vectors, vector_ld / Width, k, xv);
+    Ops::accumulate(k, xv, weights, valid, sums);
+  }
+  Ops::reduce(sums);
+  if (simd_lid == 0) {
+    Ops::store(
+        sums, valid, output, bias, alpha, beta, bias_ld, bias_fd, row0, N, tid.y);
+  }
+}
+
 template <typename T, const int vecs_per_tg, const int k_lanes>
 [[kernel]] void gemv_wide(
     const device T* mat [[buffer(0)]],
     const device T* in_vec [[buffer(1)]],
     const device T* bias [[buffer(2), function_constant(gemv_wide_do_axpby)]],
-    device T* out_vec [[buffer(3)]],
+    device void* output [[buffer(3)]],
     const constant int& in_vec_size [[buffer(4)]],
     const constant int& out_vec_size [[buffer(5)]],
     const constant int& M [[buffer(6)]],
@@ -942,7 +1135,36 @@ template <typename T, const int vecs_per_tg, const int k_lanes>
       bias += tid.z * bias_batch_stride[0];
     }
   }
-  out_vec += int64_t(tid.z) * M * out_vec_size;
+
+  if constexpr (metal::is_same_v<T, bfloat16_t> && vecs_per_tg <= 4 &&
+                k_lanes == 32) {
+    if (gemv_wide_vector_rows != 0) {
+      if (gemv_wide_vec8) {
+        gemv_wide_vectorized<T, vecs_per_tg, 4, 8>(
+            mat, in_vec, bias, output, in_vec_size, out_vec_size, matrix_ld,
+            vector_ld, alpha, beta, bias_ld, bias_fd, tid, tgpg,
+            simd_gid, simd_lid);
+      } else if (gemv_wide_vector_rows == 4) {
+        gemv_wide_vectorized<T, vecs_per_tg, 4>(
+            mat, in_vec, bias, output, in_vec_size, out_vec_size, matrix_ld,
+            vector_ld, alpha, beta, bias_ld, bias_fd, tid, tgpg,
+            simd_gid, simd_lid);
+      } else if (gemv_wide_vector_rows == 2) {
+        gemv_wide_vectorized<T, vecs_per_tg, 2>(
+            mat, in_vec, bias, output, in_vec_size, out_vec_size, matrix_ld,
+            vector_ld, alpha, beta, bias_ld, bias_fd, tid, tgpg,
+            simd_gid, simd_lid);
+      } else {
+        gemv_wide_vectorized<T, vecs_per_tg, 1>(
+            mat, in_vec, bias, output, in_vec_size, out_vec_size, matrix_ld,
+            vector_ld, alpha, beta, bias_ld, bias_fd, tid, tgpg,
+            simd_gid, simd_lid);
+      }
+      return;
+    }
+  }
+  auto out_vec = static_cast<device T*>(output) +
+      int64_t(tid.z) * M * out_vec_size;
 
   GemvWide<T, vecs_per_tg, k_lanes>::run(
       mat,

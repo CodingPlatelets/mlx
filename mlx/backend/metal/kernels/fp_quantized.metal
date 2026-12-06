@@ -266,4 +266,37 @@ instantiate_quantized_all_quants(bfloat16_t)
 instantiate_quantized_all_quants_no_global_scale(float)
 instantiate_quantized_all_quants_no_global_scale(float16_t)
 instantiate_quantized_all_quants_no_global_scale(bfloat16_t)
+
+#define instantiate_mxfp8_qmv(type, m, rn)                                      \
+  instantiate_kernel(                                                          \
+      "mxfp8_qmv_coalesced_" #type "_m_" #m "_rn_" #rn,                          \
+      mxfp8_qmv_coalesced, type, m, rn)
+
+#define instantiate_mxfp8_gather_qmv(type, rn)                                   \
+  instantiate_kernel(                                                          \
+      "mxfp8_gather_qmv_coalesced_" #type "_rn_" #rn,                             \
+      mxfp8_gather_qmv_coalesced, type, rn)
+
+#define instantiate_mxfp8_qmv_type(type) \
+  instantiate_mxfp8_qmv(type, 1, 1)      \
+  instantiate_mxfp8_qmv(type, 2, 1)      \
+  instantiate_mxfp8_qmv(type, 3, 1)      \
+  instantiate_mxfp8_qmv(type, 4, 1)      \
+  instantiate_mxfp8_qmv(type, 5, 1)      \
+  instantiate_mxfp8_qmv(type, 6, 1)      \
+  instantiate_mxfp8_qmv(type, 7, 1)      \
+  instantiate_mxfp8_qmv(type, 8, 1)      \
+  instantiate_mxfp8_qmv(type, 1, 2)      \
+  instantiate_mxfp8_qmv(type, 2, 2)      \
+  instantiate_mxfp8_qmv(type, 3, 2)      \
+  instantiate_mxfp8_qmv(type, 4, 2)      \
+  instantiate_mxfp8_qmv(type, 1, 4)      \
+  instantiate_mxfp8_qmv(type, 2, 4)      \
+  instantiate_mxfp8_qmv(type, 3, 4)      \
+  instantiate_mxfp8_qmv(type, 4, 4)      \
+  instantiate_mxfp8_gather_qmv(type, 4)
+
+instantiate_mxfp8_qmv_type(float)
+instantiate_mxfp8_qmv_type(float16_t)
+instantiate_mxfp8_qmv_type(bfloat16_t)
 // clang-format on

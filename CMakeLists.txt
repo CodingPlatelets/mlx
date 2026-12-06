@@ -156,6 +156,10 @@ include(FetchContent)
 # Avoid warning about DOWNLOAD_EXTRACT_TIMESTAMP in CMake 3.24:
 cmake_policy(SET CMP0135 NEW)
 
+if(APPLE AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../third_party")
+  include(cmake/qwen4_local_dependencies.cmake)
+endif()
+
 add_library(mlx)
 
 target_compile_features(mlx INTERFACE cxx_std_20)

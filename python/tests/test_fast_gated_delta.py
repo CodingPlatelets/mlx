@@ -296,6 +296,63 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
                     self.assertEqualArray(out_ref, out, atol=1e-1, rtol=1e-4)
                     self.assertEqualArray(hf_ref, hf, atol=1e-1, rtol=1e-4)
 
+    @unittest.skipUnless(mx.metal.is_nax_available(), "requires NAX")
+    def test_gated_delta_staged_correlated_keys(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+
+        def run(args, chunk):
+            with mx.config.scoped_update(
+                MLX_GATED_DELTA_CHUNK=1 if chunk == 1 else 16,
+                MLX_GATED_DELTA_STAGED=1,
+                MLX_GATED_DELTA_STAGED_CHUNK=chunk,
+            ):
+                result = mx.fast.gated_delta_update(*args)
+                mx.eval(*result)
+            return result
+
+        for length, pattern in (
+            (64, "identical"),
+            (2048, "identical"),
+            (1041, "alternating"),
+            (1024, "correlated"),
+        ):
+            key_shape = (1, length, 16, 128)
+            value_shape = (1, length, 32, 128)
+            q = mx.random.normal(key_shape, key=mx.random.key(6399)) / 128
+            k = mx.broadcast_to(mx.arange(128) == 0, key_shape)
+            v = mx.random.normal(value_shape, key=mx.random.key(1103))
+            g = mx.ones(value_shape[:-1])
+            state = mx.zeros((1, 32, 128, 128))
+            if pattern == "alternating":
+                # Reset a nonzero state and use alternating keys in a partial chunk.
+                g = mx.where(mx.arange(length)[None, :, None] == 0, 0.0, g)
+                k = k * (1 - 2 * (mx.arange(length) % 2))[None, :, None, None]
+                state = mx.full(state.shape, 1e4)
+            elif pattern == "correlated":
+                shared = mx.random.normal((1, 1, 16, 128), key=mx.random.key(128))
+                k = shared + 0.02 * mx.random.normal(key_shape, key=mx.random.key(129))
+                k = k / mx.linalg.norm(k, axis=-1, keepdims=True)
+                g = mx.full(g.shape, 0.9999)
+            q, k, v = (x.astype(mx.bfloat16) for x in (q, k, v))
+            for beta in (0.9, 1.0):
+                args = (q, k, v, g, mx.full(g.shape, beta), state)
+                y_ref, state_ref = run(args, 1)
+                for chunk in (16, 32):
+                    with self.subTest(
+                        length=length, pattern=pattern, beta=beta, chunk=chunk
+                    ):
+                        y, state_out = run(args, chunk)
+                        for actual, expected, atol in (
+                            (y, y_ref, 2e-3),
+                            (state_out, state_ref, 5e-3),
+                        ):
+                            actual = actual.astype(mx.float32)
+                            expected = expected.astype(mx.float32)
+                            self.assertTrue(mx.all(mx.isfinite(actual)).item())
+                            error = mx.max(mx.abs(actual - expected)).item()
+                            self.assertLessEqual(error, atol)
+
     @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
     def test_gated_delta_vjp(self):
         for dims, vectorized_g in product(self.vjp_dims, (True, False)):

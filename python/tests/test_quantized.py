@@ -2485,6 +2485,76 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 self.assertEqual(y_q.shape, y_hat.shape)
                 self.assertLess((y_q - y_hat).abs().max(), 1e-1)
 
+    def test_gather_mxfp8_prefill_range_and_tails(self):
+        # Exercise both grouped tile sizes with empty experts and partial tails.
+        for k, counts in (
+            (512, (0, 16, 17, 32, 39, 65, 37, 101)),
+            (2048, (0, 16, 17, 32, 39, 65, 127, 245)),
+        ):
+            with self.subTest(k=k):
+                e, n = len(counts), 128
+                indices = mx.array(
+                    [expert for expert, count in enumerate(counts) for _ in range(count)],
+                    dtype=mx.uint32,
+                )
+                rows = mx.arange(indices.size)
+                large_row = mx.where(rows == 0, float(2**30), 1.0)[:, None, None]
+                small_weight = mx.where(mx.arange(e) == 2, 2.0**-40, 1.0)[
+                    :, None, None
+                ]
+                x_key, w_key = mx.random.split(mx.random.key(13))
+                x = mx.random.uniform(-0.5, 0.5, (indices.size, 1, k), key=x_key)
+                x = x * large_row
+                x[1] = 0.0
+                # A single row has a range too wide for exact scaled FP16.
+                x[sum(counts[:6]), 0, 0] = 2.0**-40
+                x = x.astype(mx.bfloat16)
+                w = mx.random.uniform(-0.125, 0.125, (e, n, k), key=w_key)
+                w = w * small_weight
+                packed, scales = mx.quantize(w, mode="mxfp8")
+                w_ref = mx.dequantize(packed, scales, mode="mxfp8", dtype=mx.float32)
+                with mx.config.scoped_update(MLX_ENABLE_TF32=0):
+                    reference = mx.gather_mm(
+                        x.astype(mx.float32),
+                        w_ref.swapaxes(-1, -2),
+                        rhs_indices=indices,
+                    )
+                    mx.eval(reference)
+
+                def run(mixed):
+                    with mx.config.scoped_update(MLX_MXFP8_GATHER_MIXED=mixed):
+                        out = mx.gather_qmm(
+                            x,
+                            packed,
+                            scales,
+                            rhs_indices=indices,
+                            sorted_indices=True,
+                            mode="mxfp8",
+                        )
+                        mx.eval(out)
+                    return out
+
+                staged, mixed = run(0), run(1)
+                self.assertEqual(mixed.dtype, mx.bfloat16)
+                self.assertEqual(mixed.shape, reference.shape)
+                scale = large_row * small_weight[indices]
+                expected = reference / scale
+                for out in (staged, mixed):
+                    actual = out.astype(mx.float32) / scale
+                    cosine = mx.sum(actual * expected) / (
+                        mx.linalg.norm(actual.flatten())
+                        * mx.linalg.norm(expected.flatten())
+                    )
+                    self.assertGreater(cosine.item(), 0.9998)
+                    self.assertTrue(mx.allclose(actual, expected, atol=2e-3, rtol=5e-3))
+
+                # These experts include a rejected scale and a rejected row.
+                pos = sum(counts[:6])
+                self.assertTrue(mx.array_equal(mixed[pos], staged[pos]))
+                pos = sum(counts[:2])
+                hits = slice(pos, pos + counts[2])
+                self.assertTrue(mx.array_equal(mixed[hits], staged[hits]))
+
     @unittest.skipIf(
         is_m1_mac() and not mx.metal.is_available(),
         "Accelerate bug https://github.com/ml-explore/mlx/pull/3563",
@@ -2607,6 +2677,117 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 self.assertTrue(mx.allclose(y1, y3, atol=tol))
                 self.assertTrue(mx.allclose(y1, y4, atol=tol))
 
+    def test_mxfp8_verify_gather_routes(self):
+        tokens, top_k, experts, n, k = 4, 8, 17, 72, 256
+        w = mx.random.normal((experts, n, k), key=mx.random.key(4)) * 0.125
+        weights, scales = mx.quantize(w, mode="mxfp8")
+        w_hat = mx.dequantize(weights, scales, mode="mxfp8").swapaxes(-1, -2)
+        for batch in (2, 3):
+            with self.subTest(batch=batch):
+                x = mx.random.normal((batch * tokens, 1, k), key=mx.random.key(9))
+                x = (x * 0.125).astype(mx.bfloat16)
+                lhs = mx.arange(batch * tokens, dtype=mx.uint32).reshape(batch, tokens, 1)
+                rhs = mx.arange(batch * tokens * top_k, dtype=mx.uint32) % experts
+                rhs = rhs.reshape(batch, tokens, top_k)
+                reference = mx.gather_mm(x.astype(mx.float32), w_hat, lhs, rhs)
+                actual = mx.gather_qmm(
+                    x, weights, scales, lhs_indices=lhs, rhs_indices=rhs, mode="mxfp8"
+                )
+                self.assertEqualArray(
+                    actual.astype(mx.float32), reference, atol=3e-3, rtol=1e-2
+                )
+                if batch == 2:
+                    split = mx.stack(
+                        [
+                            mx.gather_qmm(
+                                x, weights, scales,
+                                lhs_indices=lhs[i], rhs_indices=rhs[i], mode="mxfp8",
+                            )
+                            for i in range(batch)
+                        ]
+                    )
+                    self.assertTrue(mx.array_equal(actual, split).item())
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_mxfp8_coalesced_qmv_attenuates_before_overflow(self):
+        if not mx.device_info(mx.gpu)["architecture"].endswith("17d"):
+            self.skipTest("requires coalesced MXFP8 QMV")
+        # E4M3 code 0x7e is 448. Four unscaled products overflow FP32,
+        # while the E8M0 scale makes the result finite.
+        x = mx.where(mx.arange(256) < 4, 2.0**120, 0).astype(mx.bfloat16)[None]
+        weights = mx.where(mx.arange(64) == 0, 0x7E7E7E7E, 0).astype(mx.uint32)
+        weights = mx.contiguous(mx.broadcast_to(weights, (32, 64)))
+        scales = mx.full((32, 8), 127 - 12, dtype=mx.uint8)
+        actual = mx.quantized_matmul(x, weights, scales, mode="mxfp8")
+        expected = mx.full(actual.shape, 4 * 448 * 2.0**108, dtype=mx.bfloat16)
+        self.assertTrue(mx.array_equal(actual, expected).item())
+
+    def test_gather_qmm_sorted_mxfp8_many_experts(self):
+        n, k = 64, 64
+        for experts in (256, 512):
+            with self.subTest(experts=experts):
+                counts = [17] * experts
+                for i in range(0, experts, 19):
+                    counts[i : i + 2] = [0, 67]
+                # Exercise a partial tile at the end of the first expert group.
+                counts[255] = 35
+                if experts > 256:
+                    counts[256:258] = (0, 53)
+                rows = sum(counts)
+                rhs = mx.array(
+                    [i for i, count in enumerate(counts) for _ in range(count)],
+                    dtype=mx.uint32,
+                )
+                x = mx.random.normal((rows, 1, k), key=mx.random.key(11)) * 0.125
+                x = x.astype(mx.bfloat16)
+                w = mx.random.normal((experts, n, k), key=mx.random.key(14)) * 0.125
+                weights, scales = mx.quantize(w, mode="mxfp8")
+                w_hat = mx.dequantize(weights, scales, mode="mxfp8").swapaxes(-1, -2)
+                expected = mx.gather_mm(
+                    x.astype(mx.float32), w_hat, rhs_indices=rhs, sorted_indices=True
+                )
+                actual = mx.gather_qmm(
+                    x, weights, scales, rhs_indices=rhs, sorted_indices=True, mode="mxfp8"
+                )
+                self.assertEqualArray(
+                    actual.astype(mx.float32), expected, atol=3e-3, rtol=1e-2
+                )
+
+    def test_gather_qmm_sorted_mxfp8_mixed_prefill(self):
+        top_k, n, k = 8, 64, 128
+        for tokens, experts in ((256, 256), (256, 512), (512, 512)):
+            with self.subTest(tokens=tokens, experts=experts):
+                rows = tokens * top_k
+                counts = [1] * experts
+                counts[0] = 0
+                counts[255] = 35
+                if experts > 256:
+                    counts[256:258] = [0, 53]
+                counts[-1] += rows - sum(counts)
+                rhs = mx.array(
+                    [i for i, count in enumerate(counts) for _ in range(count)],
+                    dtype=mx.uint32,
+                )
+
+                # Binary fractions keep the dot products exact in float32.
+                x = mx.random.randint(-4, 4, (rows, 1, k), key=mx.random.key(17))
+                x = (x * 0.125).astype(mx.bfloat16)
+                w = mx.random.randint(-4, 4, (experts, n, k), key=mx.random.key(23))
+                weights, scales = mx.quantize(w * 0.125, mode="mxfp8")
+                w_hat = mx.dequantize(weights, scales, mode="mxfp8").swapaxes(-1, -2)
+                expected = mx.gather_mm(
+                    x.astype(mx.float32), w_hat, rhs_indices=rhs
+                ).astype(mx.bfloat16)
+                actual = mx.gather_qmm(
+                    x,
+                    weights,
+                    scales,
+                    rhs_indices=rhs,
+                    sorted_indices=True,
+                    mode="mxfp8",
+                )
+                self.assertEqualArray(actual, expected, atol=0, rtol=0)
+
     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
     def test_gather_qmm_sorted_nax_large_m(self):
         E, N, K, group_size = 16, 64, 64, 32
@@ -2677,6 +2858,197 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     atol=1e-4,
                 )
             )
+
+    def test_gather_qmm_sorted_mxfp8_wide(self):
+        if (
+            mx.default_device() != mx.gpu
+            or not mx.metal.is_available()
+            or not mx.device_info(mx.gpu)["architecture"].endswith("17d")
+        ):
+            self.skipTest("Requires M5 Ultra Metal")
+
+        # Both halves of the final MXFP8 group must keep their BF16 bits
+        # and use the same per-row scale.
+        rows, experts = 65, 2
+        rhs = mx.repeat(mx.arange(experts, dtype=mx.uint32), rows)
+        values = mx.tile(
+            mx.where(mx.arange(rows) % 2 == 0, 1.0, 2.0**30), (experts,)
+        )
+        expected = mx.where(rhs == 0, values, -values).astype(mx.bfloat16)
+        # E4M3 encodings of +1 and -1.
+        codes = mx.array([0x38383838, 0xB8B8B8B8], dtype=mx.uint32)
+        for n, k in ((64, 32), (64, 64), (64, 128), (64, 160), (97, 160)):
+            with self.subTest(n=n, k=k, exact=True):
+                cols = mx.arange(k)
+                x = mx.where((cols == k - 17) | (cols == k - 1), values[:, None], 0)
+                x = x[:, None, :].astype(mx.bfloat16)
+                w = mx.broadcast_to(codes[:, None, None], (experts, n, k // 4))
+                shift = mx.arange(n) % 3
+                scales = 127 + shift[:, None] + mx.arange(k // 32)
+                scales = mx.broadcast_to(scales.astype(mx.uint8), (experts, n, k // 32))
+                target = expected[:, None, None] * mx.power(2.0, shift + k // 32)
+                target = target.astype(mx.bfloat16)
+                with mx.config.scoped_update(MLX_MXFP8_GATHER_MIXED=0):
+                    actual = mx.gather_qmm(
+                        x, w, scales, mode="mxfp8", rhs_indices=rhs, sorted_indices=True
+                    )
+                    self.assertTrue(mx.array_equal(actual, target))
+                    broadcast = mx.gather_qmm(
+                        x[:rows],
+                        w,
+                        scales,
+                        mode="mxfp8",
+                        rhs_indices=rhs.reshape(experts, rows),
+                        sorted_indices=True,
+                    )
+                    self.assertTrue(
+                        mx.array_equal(broadcast, target.reshape(experts, rows, 1, n))
+                    )
+
+        for n, k, experts, rows in (
+            (65, 160, 1, 17),
+            (64, 160, 8, 18),
+            (512, 2048, 16, 33),
+            (1024, 160, 512, 16),
+            (2048, 512, 256, 65),
+        ):
+            with self.subTest(n=n, k=k, experts=experts, rows=rows):
+                keys = mx.random.split(mx.random.key(53), 2)
+                # Empty experts and uneven runs on both sides of expert 256.
+                counts = [
+                    rows + expert % 3 if expert % 16 else 0
+                    for expert in range(experts)
+                ]
+                counts[0] = rows * (1 + (experts - 1) // 16) + 3
+                indices = mx.array(
+                    [e for e, count in enumerate(counts) for _ in range(count)],
+                    dtype=mx.uint32,
+                )
+                sample = []
+                row = 0
+                for count in counts:
+                    if count:
+                        sample.extend(row + i for i in range(0, count, 32))
+                        sample.append(row + count - 1)
+                    row += count
+                sample = mx.array(sample, dtype=mx.uint32)
+                x = mx.random.uniform(
+                    -0.5, 0.5, (indices.size, 1, k), key=keys[0]
+                ).astype(mx.bfloat16)
+                # Repeat a small bank with distinct weights for nearby experts.
+                bank = mx.quantize(
+                    mx.random.uniform(-0.125, 0.125, (5, n, k), key=keys[1]),
+                    mode="mxfp8",
+                )
+                codes = tuple(a[mx.arange(experts) % 5] for a in bank)
+                with mx.config.scoped_update(MLX_MXFP8_GATHER_MIXED=0):
+                    actual = mx.gather_qmm(
+                        x,
+                        *codes,
+                        mode="mxfp8",
+                        rhs_indices=indices,
+                        sorted_indices=True,
+                    )
+                    reference = mx.gather_qmm(
+                        x[sample], *codes, mode="mxfp8", rhs_indices=indices[sample]
+                    )
+                    self.assertEqual(actual.shape, (indices.size, 1, n))
+                    self.assertEqualArray(
+                        actual[sample], reference, atol=0.002, rtol=0.01
+                    )
+
+    def test_gather_qmm_swiglu(self):
+        for n, k, counts, sorted_indices in (
+            (64, 160, (3, 0, 2, 6), False),
+            (32, 32, (16, 0, 17, 49), True),
+            (64, 160, (17, 0, 33, 211), True),
+            (96, 160, (17, 0, 33, 211), True),
+            (32, 512, (16, 0, 17, 49), True),
+            (512, 2048, (17, 0, 33, 211), True),
+        ):
+            with self.subTest(n=n, k=k, sorted_indices=sorted_indices):
+                keys = mx.random.split(mx.random.key(27), 3)
+                x = mx.random.uniform(-0.5, 0.5, (sum(counts), 1, k), key=keys[0])
+                x = x.astype(mx.bfloat16)
+                w_shape = (len(counts), n, k)
+                gate = mx.random.uniform(-0.125, 0.125, w_shape, key=keys[1])
+                up = mx.random.uniform(-0.125, 0.125, w_shape, key=keys[2])
+                if sorted_indices:
+                    # Include tiny activations and weights.
+                    x[0, 0, 0] = 2.0**-40
+                    up[2] = up[2] * 2.0**-40
+                gate = mx.quantize(gate, mode="mxfp8")
+                up = mx.quantize(up, mode="mxfp8")
+                indices = mx.array(
+                    [e for e, count in enumerate(counts) for _ in range(count)],
+                    dtype=mx.uint32,
+                )
+                lhs = None if sorted_indices else mx.arange(indices.size)[::-1]
+                kwargs = dict(
+                    lhs_indices=lhs, rhs_indices=indices, sorted_indices=sorted_indices
+                )
+                with mx.config.scoped_update(MLX_MXFP8_GATHER_MIXED=0):
+                    g = mx.gather_qmm(x, *gate, mode="mxfp8", **kwargs)
+                    u = mx.gather_qmm(x, *up, mode="mxfp8", **kwargs)
+                    reference = (g * mx.sigmoid(g)) * u
+                    mx.eval(reference)
+                with mx.config.scoped_update(MLX_MXFP8_FUSED_SWIGLU=1):
+                    actual = mx.fast.gather_qmm_swiglu(x, *gate, *up, **kwargs)
+                    mx.eval(actual)
+                self.assertEqual(actual.dtype, mx.bfloat16)
+                self.assertEqual(actual.shape, reference.shape)
+                if sorted_indices and mx.default_device() == mx.gpu:
+                    self.assertTrue(mx.allclose(actual, reference, atol=0.002, rtol=0.01))
+                else:
+                    self.assertTrue(mx.array_equal(actual, reference))
+
+    def test_gather_qmm_swiglu_indirect_lhs(self):
+        # Cover both row tile sizes with repeated, non-monotonic token indices.
+        for k, counts, broadcast in (
+            (160, (15, 0, 17, 53), False),
+            (512, (15, 0, 16, 53), False),
+            (2048, (19, 0, 32, 217), True),
+        ):
+            with self.subTest(k=k, broadcast=broadcast):
+                keys = mx.random.split(mx.random.key(42), 3)
+                tokens = 29
+                routes = sum(counts)
+                x = mx.random.uniform(-0.5, 0.5, (tokens, 1, k), key=keys[0])
+                x = x.astype(mx.bfloat16)
+                shape = (len(counts), 128, k)
+                gate = mx.quantize(
+                    mx.random.uniform(-0.125, 0.125, shape, key=keys[1]), mode="mxfp8"
+                )
+                up = mx.quantize(
+                    mx.random.uniform(-0.125, 0.125, shape, key=keys[2]), mode="mxfp8"
+                )
+                rhs = mx.array(
+                    [e for e, count in enumerate(counts) for _ in range(count)],
+                    dtype=mx.uint32,
+                )
+                lhs_routes = routes // 4 if broadcast else routes
+                lhs = (mx.arange(lhs_routes) * 11 + 7) % tokens
+                if broadcast:
+                    lhs = lhs[None, :]
+                    rhs = rhs.reshape(4, -1)
+                kwargs = dict(lhs_indices=lhs, rhs_indices=rhs, sorted_indices=True)
+                with mx.config.scoped_update(MLX_MXFP8_GATHER_MIXED=0):
+                    g = mx.gather_qmm(x, *gate, mode="mxfp8", **kwargs)
+                    u = mx.gather_qmm(x, *up, mode="mxfp8", **kwargs)
+                    reference = (g * mx.sigmoid(g)) * u
+                    mx.eval(reference)
+                with mx.config.scoped_update(MLX_MXFP8_FUSED_SWIGLU=1):
+                    actual = mx.fast.gather_qmm_swiglu(x, *gate, *up, **kwargs)
+                    mx.eval(actual)
+
+                self.assertEqual(actual.dtype, mx.bfloat16)
+                self.assertEqual(actual.shape, (*rhs.shape, 1, 128))
+                if mx.default_device() == mx.gpu:
+                    self.assertTrue(
+                        mx.allclose(actual, reference, atol=0.002, rtol=0.01)
+                    )
+                else:
+                    self.assertTrue(mx.array_equal(actual, reference))
 
     def test_gather_qmm_sorted_unaligned_k(self):
         # Every case in test_gather_qmm_sorted uses K % 64 == 0, so the tail of

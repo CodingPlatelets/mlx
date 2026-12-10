@@ -49,6 +49,12 @@ option(USE_SYSTEM_FMT "Use system's provided fmt library" OFF)
 option(USE_ASAN "Enable AddressSanitizer (ASan)" OFF)
 option(USE_UBSAN "Enable UndefinedBehaviorSanitizer (UBSan)" OFF)
 option(USE_TSAN "Enable ThreadSanitizer (TSan)" OFF)
+set(_mlx_bundle_default OFF)
+if(APPLE AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
+  set(_mlx_bundle_default ON)
+endif()
+option(MLX_USE_BUNDLED_DEPS "Use dependency sources in ../third_party"
+       ${_mlx_bundle_default})
 
 # --------------------- Processor tests -------------------------
 message(
@@ -156,9 +162,11 @@ include(FetchContent)
 # Avoid warning about DOWNLOAD_EXTRACT_TIMESTAMP in CMake 3.24:
 cmake_policy(SET CMP0135 NEW)
 
-if(APPLE AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../third_party")
-  include(cmake/qwen4_local_dependencies.cmake)
+if(WIN32 AND MSVC)
+  # GGUF does not build with MSVC.
+  set(MLX_BUILD_GGUF OFF)
 endif()
+include(cmake/qwen4_local_dependencies.cmake)
 
 add_library(mlx)
 
@@ -257,10 +265,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(WIN32)
-  if(MSVC)
-    # GGUF does not build with MSVC.
-    set(MLX_BUILD_GGUF OFF)
-  endif()
   # Generate DLL and EXE in the same dir, otherwise EXE will not be able to run.
   # This is only done when MLX is built as the top project.
   if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)

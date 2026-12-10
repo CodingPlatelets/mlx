@@ -104,8 +104,9 @@ if(MLX_METAL_JIT)
                     kernels/fp4.h)
 
     make_jit_source(steel/attn/kernels/steel_attention_nax)
-    make_jit_source(gated_delta_update_nax kernels/gated_delta_nax_ops.h)
-    make_jit_source(gated_delta_update_nax_vjp kernels/gated_delta_nax_ops.h)
+    make_jit_source(
+      gated_delta_update_nax kernels/gated_delta_nax_ops.h
+      kernels/gated_delta_decay.h kernels/gated_delta_layout.h)
 
   else()
     message(
@@ -162,6 +163,10 @@ if(NOT MLX_METAL_PATH)
 endif()
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/kernels)
+
+if(MLX_METAL_VERSION GREATER_EQUAL 410)
+  target_compile_definitions(mlx PRIVATE MLX_METAL_MXFP8_MATMUL)
+endif()
 
 target_compile_definitions(mlx
                            PRIVATE METAL_PATH="${MLX_METAL_PATH}/mlx.metallib")

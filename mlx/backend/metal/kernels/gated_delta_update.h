@@ -1,6 +1,7 @@
 #pragma once
 
 #include <metal_stdlib>
+#include "mlx/backend/metal/kernels/gated_delta_decay.h"
 #include "mlx/backend/metal/kernels/utils.h"
 
 constant bool save_state [[function_constant(200)]];
@@ -19,31 +20,33 @@ constant ushort gated_delta_decode_steps [[function_constant(203)]];
     AT(TILE0, 0) = AT(TILE1, 0) + AT(TILE2, 0); \
     AT(TILE0, 1) = AT(TILE1, 1) + AT(TILE2, 1); \
   }
-#define FMA(TILE0, S, TILE1, TILE2)                 \
-  {                                                 \
-    AT(TILE0, 0) = S * AT(TILE1, 0) + AT(TILE2, 0); \
-    AT(TILE0, 1) = S * AT(TILE1, 1) + AT(TILE2, 1); \
+#define FMA(TILE0, S, TILE1, TILE2)                                     \
+  {                                                                     \
+    AT(TILE0, 0) =                                                      \
+        (S) == 0.0f ? AT(TILE2, 0) : (S) * AT(TILE1, 0) + AT(TILE2, 0); \
+    AT(TILE0, 1) =                                                      \
+        (S) == 0.0f ? AT(TILE2, 1) : (S) * AT(TILE1, 1) + AT(TILE2, 1); \
   }
 
-#define SCALE(TILE0, S) \
-  {                     \
-    AT(TILE0, 0) *= S;  \
-    AT(TILE0, 1) *= S;  \
+#define SCALE(TILE0, S)                                \
+  {                                                    \
+    AT(TILE0, 0) = gated_delta_scale(AT(TILE0, 0), S); \
+    AT(TILE0, 1) = gated_delta_scale(AT(TILE0, 1), S); \
   }
-#define SCALE2(TILE0, S0, S1) \
-  {                           \
-    AT(TILE0, 0) *= S0;       \
-    AT(TILE0, 1) *= S1;       \
+#define SCALE2(TILE0, S0, S1)                           \
+  {                                                     \
+    AT(TILE0, 0) = gated_delta_scale(AT(TILE0, 0), S0); \
+    AT(TILE0, 1) = gated_delta_scale(AT(TILE0, 1), S1); \
   }
-#define SCALE_TRI(TILE0, S0, S1)            \
-  {                                         \
-    AT(TILE0, 0) *= fn > fm ? 0.f : S0;     \
-    AT(TILE0, 1) *= fn + 1 > fm ? 0.f : S1; \
+#define SCALE_TRI(TILE0, S0, S1)                                            \
+  {                                                                         \
+    AT(TILE0, 0) = fn > fm ? 0.f : gated_delta_scale(AT(TILE0, 0), S0);     \
+    AT(TILE0, 1) = fn + 1 > fm ? 0.f : gated_delta_scale(AT(TILE0, 1), S1); \
   }
-#define SCALE_TRIEQ(TILE0, S0, S1)           \
-  {                                          \
-    AT(TILE0, 0) *= fn >= fm ? 0.f : S0;     \
-    AT(TILE0, 1) *= fn + 1 >= fm ? 0.f : S1; \
+#define SCALE_TRIEQ(TILE0, S0, S1)                                           \
+  {                                                                          \
+    AT(TILE0, 0) = fn >= fm ? 0.f : gated_delta_scale(AT(TILE0, 0), S0);     \
+    AT(TILE0, 1) = fn + 1 >= fm ? 0.f : gated_delta_scale(AT(TILE0, 1), S1); \
   }
 
 // lambdas are not supported in metal 14 so porting to macros.
@@ -76,27 +79,29 @@ constant ushort gated_delta_decode_steps [[function_constant(203)]];
   {                                                                            \
     const short valid_rows = (VALID);                                          \
                                                                                \
-    float g_val = (thread_index_in_simdgroup < (uint)valid_rows)               \
-        ? metal::fast::log(                                                    \
-              metal::max(                                                      \
-                  static_cast<float>(                                          \
-                      g_[thread_index_in_simdgroup * Hv + hv_idx]),            \
-                  1e-6f))                                                      \
-        : 0.0f;                                                                \
-                                                                               \
-    float gamma_val = simd_prefix_inclusive_sum(g_val);                        \
-                                                                               \
+    const float gate = thread_index_in_simdgroup < uint(valid_rows)            \
+        ? g_[thread_index_in_simdgroup * Hv + hv_idx]                          \
+        : 1.0f;                                                                \
+    const auto prefix = gated_delta_decay_prefix(gate);                        \
     if (thread_index_in_simdgroup < C) {                                       \
-      gamma[thread_index_in_simdgroup] = gamma_val;                            \
+      gamma[thread_index_in_simdgroup] = prefix;                               \
     }                                                                          \
     simdgroup_barrier(mem_flags::mem_threadgroup);                             \
                                                                                \
-    float gamma_fm = metal::fast::exp(gamma[fm]);                              \
-    float gamma_fmdfn = metal::fast::exp(gamma[fm] - gamma[fn]);               \
-    float gamma_fmdfn1 = metal::fast::exp(gamma[fm] - gamma[fn + 1]);          \
-    float gamma_Cdfn = metal::fast::exp(gamma[C - 1] - gamma[fn]);             \
-    float gamma_Cdfn1 = metal::fast::exp(gamma[C - 1] - gamma[fn + 1]);        \
-    float gamma_C = metal::fast::exp(gamma[C - 1]);                            \
+    const float gamma_fm = gated_delta_decay(gamma[fm]);                       \
+    const float gamma_fmdfn = gated_delta_decay(gamma[fm], gamma[fn]);         \
+    const float gamma_fmdfn1 = gated_delta_decay(gamma[fm], gamma[fn + 1]);    \
+    const float gamma_Cdfn = gated_delta_decay(gamma[C - 1], gamma[fn]);       \
+    const float gamma_Cdfn1 = gated_delta_decay(gamma[C - 1], gamma[fn + 1]);  \
+    const float gamma_C = gated_delta_decay(gamma[C - 1]);                     \
+                                                                               \
+    if (save_state) {                                                          \
+      for (int kk = 0; kk < Dk; kk += 8) {                                     \
+        simdgroup_store(                                                       \
+            S_tile[kk / 8], checkpoint + kk, Dk, ulong2(0, 0), true);          \
+      }                                                                        \
+      checkpoint += Dv * Dk;                                                   \
+    }                                                                          \
                                                                                \
     float beta_fm = (fm < valid_rows) ? beta_[fm * Hv + hv_idx] : 0.0f;        \
                                                                                \
@@ -109,7 +114,7 @@ constant ushort gated_delta_decode_steps [[function_constant(203)]];
     }                                                                          \
                                                                                \
     KKtK_tile = KKt_tile;                                                      \
-    SCALE_TRIEQ(KKtK_tile, beta_fm, beta_fm)                                   \
+    SCALE_TRIEQ(KKtK_tile, beta_fm * gamma_fmdfn, beta_fm * gamma_fmdfn1)      \
                                                                                \
     simdgroup_float8x8 Tinv, P;                                                \
     AT(P, 0) = AT(KKtK_tile, 0);                                               \
@@ -126,13 +131,10 @@ constant ushort gated_delta_decode_steps [[function_constant(203)]];
     MLX_MTL_PRAGMA_UNROLL                                                      \
     for (int kk = 0; kk < Dk; kk += 8) {                                       \
       LOAD_M(K_tile, k_ + kk, Dk * Hk, B)                                      \
-      SCALE(K_tile, beta_fm)                                                   \
+      SCALE(K_tile, beta_fm * gamma_fm)                                        \
       simdgroup_multiply(W_tile, Tinv, K_tile);                                \
-      SCALE(W_tile, gamma_fm)                                                  \
       simdgroup_multiply_accumulate(WS_tile, W_tile, S_tile[kk / 8], WS_tile); \
     }                                                                          \
-                                                                               \
-    SCALE_TRI(Tinv, gamma_fmdfn, gamma_fmdfn1)                                 \
                                                                                \
     LOAD_M(V_tile, v_ + dv_idx, Dv * Hv, B)                                    \
     SCALE(V_tile, beta_fm)                                                     \
@@ -180,6 +182,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C>
     device InT* y [[buffer(6)]],
     device float* state_out [[buffer(7)]],
     constant int& T [[buffer(8)]],
+    device float* state_cache [[buffer(9), function_constant(save_state)]],
     uint3 thread_position_in_grid [[thread_position_in_grid]],
     uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
     uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
@@ -197,27 +200,22 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C>
   auto dv_idx = thread_position_in_grid.y * 8;
   const short sg_id = thread_position_in_threadgroup.y; // 0..3
 
-#define OUTPUT(T)          \
-  if (true) {              \
-    simdgroup_store(T, y); \
-    return;                \
-  }
   // set up pointers
   // g: [B, T, Hv]
-  auto g_ = g + b_idx * T * Hv;
+  auto g_ = g + size_t(b_idx) * T * Hv;
 
   // q, k: [B, T, Hk, Dk]
-  auto q_ = q + b_idx * T * Hk * Dk + hk_idx * Dk;
-  auto k_ = k + b_idx * T * Hk * Dk + hk_idx * Dk;
+  auto q_ = q + size_t(b_idx) * T * Hk * Dk + hk_idx * Dk;
+  auto k_ = k + size_t(b_idx) * T * Hk * Dk + hk_idx * Dk;
 
   // v, y: [B, T, Hv, Dv]
-  y += b_idx * T * Hv * Dv + hv_idx * Dv;
-  auto v_ = v + b_idx * T * Hv * Dv + hv_idx * Dv;
-  auto beta_ = beta + b_idx * T * Hv;
+  y += size_t(b_idx) * T * Hv * Dv + hv_idx * Dv;
+  auto v_ = v + size_t(b_idx) * T * Hv * Dv + hv_idx * Dv;
+  auto beta_ = beta + size_t(b_idx) * T * Hv;
 
   // state_in, state_out: [B, Hv, Dv, Dk]
-  auto i_state = state_in + (n * Dv + dv_idx) * Dk;
-  auto o_state = state_out + (n * Dv + dv_idx) * Dk;
+  auto i_state = state_in + (size_t(n) * Dv + dv_idx) * Dk;
+  auto o_state = state_out + (size_t(n) * Dv + dv_idx) * Dk;
 
   simdgroup_float8x8 S_tile[Dk / 8];
 
@@ -234,8 +232,13 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C>
   // tiles for WY form computation
   simdgroup_float8x8 KKtK_tile, KKt_tile;
 
-  threadgroup float gamma_all[C * 4];
-  threadgroup float* gamma = gamma_all + sg_id * C;
+  threadgroup GatedDeltaDecay gamma_all[C * 4];
+  threadgroup GatedDeltaDecay* gamma = gamma_all + sg_id * C;
+  device float* checkpoint = nullptr;
+  if (save_state) {
+    const int n_chunks = 1 + (T - 1) / C;
+    checkpoint = state_cache + (size_t(n) * n_chunks * Dv + dv_idx) * Dk;
+  }
 
   simdgroup_float8x8 I_tile = make_filled_simdgroup_matrix<float, 8>(0.f);
   AT(I_tile, 0) = (fm == fn) ? 1.0f : 0.0f;
@@ -248,7 +251,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C>
 
   int t = 0;
   MLX_MTL_PRAGMA_UNROLL
-  for (; t + C <= T; t += C) {
+  for (; t <= T - C; t += C) {
     PROCESS_CHUNK_SG(false, S_tile, C);
     q_ += C * Hk * Dk;
     k_ += C * Hk * Dk;
@@ -288,10 +291,10 @@ METAL_FUNC void gated_delta_decode_pair_step(
     device InT* y,
     bool write) {
   using InputVec = metal::vec<InT, 4>;
-  const auto key = float4(*reinterpret_cast<const device InputVec*>(
-      k + Step * QKStride));
-  const auto query = float4(*reinterpret_cast<const device InputVec*>(
-      q + Step * QKStride));
+  const auto key =
+      float4(*reinterpret_cast<const device InputVec*>(k + Step * QKStride));
+  const auto query =
+      float4(*reinterpret_cast<const device InputVec*>(q + Step * QKStride));
   const float gate = g[Step * GateStride];
   const float beta_t = beta[Step * GateStride];
   const auto value = v + Step * VStride;
@@ -332,25 +335,26 @@ METAL_FUNC void gated_delta_seq_rows(
   constexpr int n_per_t = Dk / 32;
 
   // q, k: [B, T, Hk, Dk]
-  auto q_ = q + b_idx * T * Hk * Dk + hk_idx * Dk;
-  auto k_ = k + b_idx * T * Hk * Dk + hk_idx * Dk;
+  auto q_ = q + size_t(b_idx) * T * Hk * Dk + hk_idx * Dk;
+  auto k_ = k + size_t(b_idx) * T * Hk * Dk + hk_idx * Dk;
 
   // v, y: [B, T, Hv, Dv]
-  auto v_ = v + b_idx * T * Hv * Dv + hv_idx * Dv;
-  y += b_idx * T * Hv * Dv + hv_idx * Dv;
+  auto v_ = v + size_t(b_idx) * T * Hv * Dv + hv_idx * Dv;
+  y += size_t(b_idx) * T * Hv * Dv + hv_idx * Dv;
 
   auto dk_idx = pos.x;
   auto dv_idx = pos.y * Rows;
 
   // state_in, state_out: [B, Hv, Dv, Dk]
-  auto i_state = state_in + (n * Dv + dv_idx) * Dk;
-  auto o_state = state_out + (n * Dv + dv_idx) * Dk;
+  auto i_state = state_in + (size_t(n) * Dv + dv_idx) * Dk;
+  auto o_state = state_out + (size_t(n) * Dv + dv_idx) * Dk;
 
   using StateVec = metal::vec<float, n_per_t>;
   using InputVec = metal::vec<InT, n_per_t>;
 
-  auto g_ = g + (vectorized_g ? (b_idx * T * Hv * Dk) : (b_idx * T * Hv));
-  auto beta_ = beta + b_idx * T * Hv;
+  auto g_ = g +
+      (vectorized_g ? (size_t(b_idx) * T * Hv * Dk) : (size_t(b_idx) * T * Hv));
+  auto beta_ = beta + size_t(b_idx) * T * Hv;
 
   if constexpr (Rows == 2) {
     auto state0 = reinterpret_cast<const device float4*>(i_state)[dk_idx];
@@ -389,7 +393,7 @@ METAL_FUNC void gated_delta_seq_rows(
       }
     }
 
-    const int n_ckpt = (T + Ckpt - 1) / Ckpt;
+    const int n_ckpt = 1 + (T - 1) / Ckpt;
     for (int t = 0; t < T; ++t) {
       StateVec key, query;
       if (gated_delta_vector_load) {
@@ -407,7 +411,7 @@ METAL_FUNC void gated_delta_seq_rows(
       // The backward pass replays from the state before this step.
       if (save_state && (t % Ckpt) == 0) {
         auto c_state =
-            state_cache + ((n * n_ckpt + t / Ckpt) * Dv + dv_idx) * Dk;
+            state_cache + ((size_t(n) * n_ckpt + t / Ckpt) * Dv + dv_idx) * Dk;
         for (int i = 0; i < n_per_t; ++i) {
           c_state[n_per_t * dk_idx + i] = state[i];
         }

@@ -75,6 +75,21 @@ MLX_API std::vector<array> gated_delta_update(
     const std::optional<array>& mask = std::nullopt,
     StreamOrDevice s = {});
 
+/** Applies SwiGLU to two gathered quantized projections. */
+MLX_API array gather_qmm_swiglu(
+    const array& x,
+    const array& w_gate,
+    const array& scales_gate,
+    const array& w_up,
+    const array& scales_up,
+    const std::optional<array>& lhs_indices = std::nullopt,
+    const std::optional<array>& rhs_indices = std::nullopt,
+    bool sorted_indices = false,
+    int group_size = 32,
+    int bits = 8,
+    const std::string& mode = "mxfp8",
+    StreamOrDevice s = {});
+
 using CustomKernelFunction = std::function<std::vector<array>(
     const std::vector<array>&,
     const std::vector<Shape>&,

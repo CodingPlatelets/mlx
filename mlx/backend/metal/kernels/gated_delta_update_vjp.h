@@ -44,25 +44,25 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
   const int v_stride = Hv * Dv;
   const int g_stride = vectorized_g ? (Hv * Dk) : Hv;
 
-  auto q_base = q + b_idx * T * qk_stride + hk_idx * Dk;
-  auto k_base = k + b_idx * T * qk_stride + hk_idx * Dk;
-  auto dq_base = dq + b_idx * T * qk_stride + hk_idx * Dk;
-  auto dk_base = dk + b_idx * T * qk_stride + hk_idx * Dk;
+  auto q_base = q + size_t(b_idx) * T * qk_stride + hk_idx * Dk;
+  auto k_base = k + size_t(b_idx) * T * qk_stride + hk_idx * Dk;
+  auto dq_base = dq + size_t(b_idx) * T * qk_stride + hk_idx * Dk;
+  auto dk_base = dk + size_t(b_idx) * T * qk_stride + hk_idx * Dk;
 
-  auto v_base = v + b_idx * T * v_stride + hv_idx * Dv;
-  auto dv_base = dv + b_idx * T * v_stride + hv_idx * Dv;
-  auto co_base = cot_o + b_idx * T * v_stride + hv_idx * Dv;
+  auto v_base = v + size_t(b_idx) * T * v_stride + hv_idx * Dv;
+  auto dv_base = dv + size_t(b_idx) * T * v_stride + hv_idx * Dv;
+  auto co_base = cot_o + size_t(b_idx) * T * v_stride + hv_idx * Dv;
 
   auto g_offset = vectorized_g ? (hv_idx * Dk) : hv_idx;
-  auto g_base = g + b_idx * T * g_stride + g_offset;
-  auto b_base = b + b_idx * T * Hv + hv_idx;
-  auto dg_base = dg + b_idx * T * g_stride + g_offset;
-  auto db_base = db + b_idx * T * Hv + hv_idx;
+  auto g_base = g + size_t(b_idx) * T * g_stride + g_offset;
+  auto b_base = b + size_t(b_idx) * T * Hv + hv_idx;
+  auto dg_base = dg + size_t(b_idx) * T * g_stride + g_offset;
+  auto db_base = db + size_t(b_idx) * T * Hv + hv_idx;
 
-  const int n_ckpt = (T + Ckpt - 1) / Ckpt;
+  const int n_ckpt = 1 + (T - 1) / Ckpt;
 
   float s_hat[n_per_t];
-  auto base_state = cot_h + (n * Dv + dv_idx) * Dk;
+  auto base_state = cot_h + (size_t(n) * Dv + dv_idx) * Dk;
   for (int i = 0; i < n_per_t; i++) {
     s_hat[i] = base_state[n_per_t * dk_idx + i];
   }
@@ -81,7 +81,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
     // Replay forward from the checkpoint, recording the entry state of each
     // step in the segment.
     auto c_state =
-        state_cache + n * n_ckpt * Dv * Dk + seg_idx * Dv * Dk + dv_idx * Dk;
+        state_cache + ((size_t(n) * n_ckpt + seg_idx) * Dv + dv_idx) * Dk;
 
     float s[n_per_t];
     for (int i = 0; i < n_per_t; ++i) {
@@ -89,7 +89,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
     }
 
     for (int j = 0; j < seg_len; ++j) {
-      const int t = t0 + j;
+      const size_t t = size_t(t0) + j;
 
       for (int i = 0; i < n_per_t; ++i) {
         seg[j][i] = s[i];
@@ -119,7 +119,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
 
     // Backward over the same steps, newest first.
     for (int j = seg_len - 1; j >= 0; --j) {
-      const int t = t0 + j;
+      const size_t t = size_t(t0) + j;
 
       auto g_t = g_base + t * g_stride;
       auto dg_t = dg_base + t * g_stride;
@@ -194,6 +194,6 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
 
   for (int i = 0; i < n_per_t; ++i) {
     auto s_idx = n_per_t * dk_idx + i;
-    dh[(n * Dv + dv_idx) * Dk + s_idx] = s_hat[i];
+    dh[(size_t(n) * Dv + dv_idx) * Dk + s_idx] = s_hat[i];
   }
 }

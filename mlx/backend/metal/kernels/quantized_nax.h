@@ -759,7 +759,7 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    if (bi >= src_tile_dim.y) {
+    if (bi >= src_tile_dim.y || bj * pack_factor >= src_tile_dim.x) {
       for (int i = 0; i < n_reads * pack_factor; i++) {
         dst[i] = T(0);
       }
@@ -892,7 +892,7 @@ struct QuantizedBlockLoader<
       return;
     }
 
-    if (bi >= src_tile_dim.y) {
+    if (bi >= src_tile_dim.y || bj * pack_factor >= src_tile_dim.x) {
       for (int i = 0; i < n_reads * pack_factor; i++) {
         dst[i] = T(0);
       }
@@ -2088,7 +2088,7 @@ template <
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         STEEL_PRAGMA_NO_UNROLL
-        for (int kk1 = 0; kk1 < BK; kk1 += SK) {
+        for (int kk1 = 0; kk1 < k_remain; kk1 += SK) {
           if (sg_active) {
             NAXTile<T, TM, TK> Atile;
             NAXTile<T, BR, BC> Btile;

@@ -405,6 +405,32 @@ class ConvertFP8 : public Primitive {
   bool to_fp8_;
 };
 
+class GatherQMMSwiGLU : public Custom {
+ public:
+  GatherQMMSwiGLU(
+      Stream stream,
+      std::function<std::vector<array>(std::vector<array>)> fallback)
+      : Custom(stream, std::move(fallback)) {}
+
+  static bool is_available(Stream stream);
+
+  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+      override {
+    throw std::runtime_error("[gather_qmm_swiglu] Expected a Metal stream.");
+  }
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+      override;
+
+  std::vector<array> vjp(
+      const std::vector<array>& primals,
+      const std::vector<array>& cotangents,
+      const std::vector<int>& argnums,
+      const std::vector<array>& outputs) override;
+
+  DEFINE_NAME(GatherQMMSwiGLU)
+  DEFINE_DEFAULT_IS_EQUIVALENT()
+};
+
 class GatedDeltaUpdate : public Custom {
  public:
   GatedDeltaUpdate(

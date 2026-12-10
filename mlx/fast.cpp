@@ -2,6 +2,7 @@
 #include <cassert>
 #include <numeric>
 
+#include "mlx/backend/common/gated_delta_update.h"
 #include "mlx/fast.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
@@ -1078,6 +1079,106 @@ bool ScaledDotProductAttentionVJP::is_equivalent(const Primitive& other) const {
       has_sinks_ == a_other.has_sinks_ && window_size_ == a_other.window_size_;
 }
 
+array gather_qmm_swiglu(
+    const array& x,
+    const array& w_gate,
+    const array& scales_gate,
+    const array& w_up,
+    const array& scales_up,
+    const std::optional<array>& lhs_indices,
+    const std::optional<array>& rhs_indices,
+    bool sorted_indices,
+    int group_size,
+    int bits,
+    const std::string& mode,
+    StreamOrDevice stream) {
+  auto s = to_stream(stream);
+  auto project = [s, sorted_indices, group_size, bits, mode](
+                     const array& values,
+                     const array& w,
+                     const array& scales,
+                     const std::optional<array>& lhs,
+                     const std::optional<array>& rhs) {
+    return gather_qmm(
+        values,
+        w,
+        scales,
+        std::nullopt,
+        lhs,
+        rhs,
+        true,
+        group_size,
+        bits,
+        mode,
+        std::nullopt,
+        sorted_indices,
+        s);
+  };
+  auto gate = project(x, w_gate, scales_gate, lhs_indices, rhs_indices);
+  auto up = project(x, w_up, scales_up, lhs_indices, rhs_indices);
+
+  if (sorted_indices && rhs_indices && mode == "mxfp8" && group_size == 32 &&
+      bits == 8 && x.dtype() == bfloat16 && x.shape(-2) == 1 &&
+      x.shape(-1) > 0 && x.shape(-1) % 32 == 0 && w_gate.ndim() == 3 &&
+      w_gate.shape() == w_up.shape() && gate.shape(-1) > 0 &&
+      gate.shape(-1) <= 4096 && gate.shape(-1) % 32 == 0 &&
+      w_gate.shape(0) > 0 &&
+      (lhs_indices ||
+       gate.inputs().back().shape() ==
+           Shape(x.shape().begin(), x.shape().end() - 2)) &&
+      gate.inputs().back().size() >= 16 &&
+      gate.inputs().back().size() / w_gate.shape(0) >= 4 &&
+      !detail::in_dynamic_tracing() && !detail::in_export_tracing() &&
+      GatherQMMSwiGLU::is_available(s)) {
+    auto fallback = [s, project](std::vector<array> inputs) {
+      const auto lhs =
+          inputs.size() == 7 ? std::optional{inputs[6]} : std::nullopt;
+      auto gate = project(inputs[0], inputs[1], inputs[2], lhs, inputs[5]);
+      auto up = project(inputs[0], inputs[3], inputs[4], lhs, inputs[5]);
+      return std::vector<array>{
+          multiply(multiply(gate, sigmoid(gate, s), s), up, s)};
+    };
+    std::vector<array> inputs = {
+        x, w_gate, scales_gate, w_up, scales_up, gate.inputs().back()};
+    if (lhs_indices) {
+      inputs.push_back(gate.inputs()[gate.inputs().size() - 2]);
+    }
+    return array(
+        gate.shape(),
+        gate.dtype(),
+        std::make_shared<GatherQMMSwiGLU>(s, std::move(fallback)),
+        std::move(inputs));
+  }
+  return multiply(multiply(gate, sigmoid(gate, s), s), up, s);
+}
+
+std::vector<array> GatherQMMSwiGLU::vjp(
+    const std::vector<array>& primals,
+    const std::vector<array>& cotangents,
+    const std::vector<int>& argnums,
+    const std::vector<array>&) {
+  if (argnums != std::vector<int>{0}) {
+    throw std::invalid_argument(
+        "[gather_qmm_swiglu] Only gradients with respect to x are supported.");
+  }
+  auto f = [this, &primals](const array& x) {
+    auto inputs = primals;
+    inputs[0] = x;
+    return fallback_(std::move(inputs))[0];
+  };
+  return {mlx::core::vjp(f, primals[0], cotangents[0]).second};
+}
+
+#ifndef MLX_METAL_MXFP8_MATMUL
+bool GatherQMMSwiGLU::is_available(Stream) {
+  return false;
+}
+
+void GatherQMMSwiGLU::eval_gpu(const std::vector<array>&, std::vector<array>&) {
+  throw std::runtime_error("[gather_qmm_swiglu] Metal 4.1 is required.");
+}
+#endif
+
 std::vector<array> gated_delta_update(
     const array& queries,
     const array& keys,
@@ -1087,6 +1188,14 @@ std::vector<array> gated_delta_update(
     const std::optional<array>& initial_state, /* = std::nullopt */
     const std::optional<array>& mask_, /* = std::nullopt */
     StreamOrDevice s_ /* = {} */) {
+  gdn::validate_gated_delta_inputs(
+      queries,
+      keys,
+      values,
+      gates,
+      beta_,
+      initial_state ? &*initial_state : nullptr,
+      mask_ ? &*mask_ : nullptr);
   // determine output dtype
   auto s = to_stream(s_);
 
@@ -1113,6 +1222,9 @@ std::vector<array> gated_delta_update(
 
   auto h0 = initial_state.has_value() ? astype(*initial_state, float32, s)
                                       : zeros({B, Hv, Dv, Dk}, float32, s);
+  if (T == 0 || B == 0) {
+    return {v, h0};
+  }
 
   bool has_mask = mask_.has_value();
   auto mask = has_mask ? astype(*mask_, bool_, s) : array(false);
@@ -1210,16 +1322,6 @@ std::vector<array> GatedDeltaUpdate::vjp(
     const std::vector<array>& cotangents,
     const std::vector<int>& argnums,
     const std::vector<array>& outputs) {
-  const int Hk = primals[0].shape(2);
-  const int Dk = primals[0].shape(3);
-  const int Hv = primals[2].shape(2);
-  const int Dv = primals[2].shape(3);
-
-  if (GatedDeltaUpdateVJP::use_fallback(Hk, Dk, Hv, Dv, stream()) ||
-      config::get("MLX_GATED_DELTA_VJP_FALLBACK", 0)) {
-    return Custom::vjp(primals, cotangents, argnums, outputs);
-  }
-
   if (primals.size() != 6) {
     throw std::runtime_error(
         "[GatedDeltaUpdate::vjp] expected 6 primals (q,k,v,g,beta,h0), got " +
@@ -1229,6 +1331,16 @@ std::vector<array> GatedDeltaUpdate::vjp(
     throw std::runtime_error(
         "[GatedDeltaUpdate::vjp] expected 2 cotangents (out, state), got " +
         std::to_string(cotangents.size()));
+  }
+
+  const int Hk = primals[0].shape(2);
+  const int Dk = primals[0].shape(3);
+  const int Hv = primals[2].shape(2);
+  const int Dv = primals[2].shape(3);
+
+  if (GatedDeltaUpdateVJP::use_fallback(Hk, Dk, Hv, Dv, stream()) ||
+      config::get("MLX_GATED_DELTA_VJP_FALLBACK", 0)) {
+    return Custom::vjp(primals, cotangents, argnums, outputs);
   }
 
   std::vector<array> inputs = primals; // q,k,v,g,beta,h0  (indices 0..5)

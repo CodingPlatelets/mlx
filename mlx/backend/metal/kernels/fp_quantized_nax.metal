@@ -91,10 +91,24 @@
   instantiate_grouped_qmm(gather_qmm_rhs_nax, type, mode, group_size, bits, has_global_scale, 1, 32, 64) \
   instantiate_grouped_qmm(gather_qmm_rhs_nax, type, mode, group_size, bits, has_global_scale, 1, 64, 64)
 
-#define instantiate_mxfp8_grouped_staged(type, bm) \
+#define instantiate_mxfp8_grouped_staged_variant(type, bm, aligned, lhs, suffix) \
   instantiate_kernel(                           \
-      "mxfp8_gather_qmm_rhs_staged_" #type "_bm_" #bm, \
-      fp_gather_qmm_rhs_staged, type, 32, 8, bm)
+      "mxfp8_gather_qmm_rhs_staged_" #type "_bm_" #bm "_bn_64" suffix, \
+      fp_gather_qmm_rhs_staged, type, bm, aligned, lhs)
+
+#define instantiate_mxfp8_grouped_staged(type, bm) \
+  instantiate_mxfp8_grouped_staged_variant(type, bm, true, false, "") \
+  instantiate_mxfp8_grouped_staged_variant(type, bm, false, false, "_tail") \
+  instantiate_mxfp8_grouped_staged_variant(type, bm, true, true, "_lhs_1") \
+  instantiate_mxfp8_grouped_staged_variant(type, bm, false, true, "_tail_lhs_1")
+
+#define instantiate_mxfp8_grouped_swiglu(bm) \
+  instantiate_kernel(                      \
+      "mxfp8_gather_qmm_rhs_swiglu_bm_" #bm "_bn_32_lhs_0", \
+      fp_gather_qmm_rhs_swiglu, bm, false) \
+  instantiate_kernel(                      \
+      "mxfp8_gather_qmm_rhs_swiglu_bm_" #bm "_bn_32_lhs_1", \
+      fp_gather_qmm_rhs_swiglu, bm, true)
 
 instantiate_kernel("mxfp8_gather_qmm_rhs_tiles_bm_32", fp_gather_qmm_rhs_tiles, 32)
 instantiate_kernel("mxfp8_gather_qmm_rhs_tiles_bm_64", fp_gather_qmm_rhs_tiles, 64)
@@ -102,6 +116,12 @@ instantiate_mxfp8_grouped_staged(float16_t, 32)
 instantiate_mxfp8_grouped_staged(float16_t, 64)
 instantiate_mxfp8_grouped_staged(bfloat16_t, 32)
 instantiate_mxfp8_grouped_staged(bfloat16_t, 64)
+instantiate_mxfp8_grouped_swiglu(32)
+instantiate_mxfp8_grouped_swiglu(64)
+#if __METAL_VERSION__ >= 410 && defined(__HAVE_TENSOR_MULTIPLANE__)
+instantiate_kernel("mxfp8_gather_qmm_rhs_mixed_bm_32", fp_gather_qmm_rhs_mixed, 32)
+instantiate_kernel("mxfp8_gather_qmm_rhs_mixed_bm_64", fp_gather_qmm_rhs_mixed, 64)
+#endif
 
 ///////////////////////////////////////////////////////////////////////////////
 // fp_qmv_nax

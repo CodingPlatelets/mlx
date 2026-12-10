@@ -12,6 +12,7 @@
 #include "mlx/backend/metal/reduce.h"
 #include "mlx/backend/metal/unary.h"
 #include "mlx/backend/metal/utils.h"
+#include "mlx/config.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
@@ -2017,12 +2018,160 @@ void gather_qvm(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
+static std::pair<array, int> make_mxfp8_gather_tiles(
+    const array& indices,
+    int M,
+    int E,
+    int N,
+    int bm,
+    metal::Device& d,
+    const Stream& s) {
+  const auto min_tiles = ceildiv(M, bm);
+  const size_t max_tiles = std::min<size_t>(M, min_tiles + E - 1);
+  const int swizzle_log = 0;
+  const int row_group = 1 << swizzle_log;
+  const int grid_rows = row_group * ceildiv(max_tiles, row_group);
+  auto& encoder = metal::get_command_encoder(s);
+  array tiles({grid_rows, 4}, int32, nullptr, {});
+  tiles.set_data(allocator::malloc(tiles.nbytes()));
+  encoder.add_temporary(tiles);
+
+  auto name = "mxfp8_gather_qmm_rhs_tiles_bm_" + std::to_string(bm);
+  auto kernel = get_qmm_nax_kernel(
+      d,
+      name,
+      get_template_definition(name, "fp_gather_qmm_rhs_tiles", bm),
+      "mxfp8");
+  encoder.set_compute_pipeline_state(kernel);
+  encoder.set_input_array(indices, 0);
+  encoder.set_output_array(tiles, 1);
+  encoder.set_bytes(M, 2);
+  encoder.set_bytes(E, 3);
+  encoder.set_bytes(grid_rows, 4);
+  encoder.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+  return {std::move(tiles), swizzle_log};
+}
+
+static MTL::Size
+mxfp8_gather_grid(int N, int bn, const array& tiles, int swizzle_log) {
+  const int row_group = 1 << swizzle_log;
+  return MTL::Size(row_group * ceildiv(N, bn), tiles.shape(0) / row_group, 1);
+}
+
+static MTL::Size mxfp8_gather_group(int bm) {
+  return MTL::Size(32, 64 / bm, bm / 16);
+}
+
+#ifdef MLX_METAL_MXFP8_MATMUL
+static bool mxfp8_gather_mixed_available(metal::Device& d) {
+  if (__builtin_available(macOS 27, iOS 27, tvOS 27, visionOS 27, *)) {
+    return metal::is_nax_available() && d.get_architecture_gen() == 17 &&
+        d.get_architecture().back() == 'd';
+  }
+  return false;
+}
+
+void dispatch_mxfp8_gather_mixed(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& tiles,
+    array& out,
+    int N,
+    int K,
+    int bm,
+    metal::Device& d,
+    const Stream& s) {
+  constexpr int bn = 64;
+  auto name = "mxfp8_gather_qmm_rhs_mixed_bm_" + std::to_string(bm);
+  auto kernel = get_qmm_nax_kernel(
+      d,
+      name,
+      get_template_definition(name, "fp_gather_qmm_rhs_mixed", bm),
+      "mxfp8");
+  auto& encoder = metal::get_command_encoder(s);
+  encoder.set_compute_pipeline_state(kernel);
+  encoder.set_input_array(x, 0);
+  encoder.set_input_array(w, 1);
+  encoder.set_input_array(scales, 2);
+  encoder.set_input_array(tiles, 4);
+  encoder.set_output_array(out, 5);
+  encoder.set_bytes(N, 7);
+  encoder.set_bytes(K, 8);
+  encoder.dispatch_threadgroups(
+      MTL::Size(N / bn, tiles.shape(0), 1), MTL::Size(32, 2, 2));
+}
+
+bool fast::GatherQMMSwiGLU::is_available(Stream s) {
+  return s.device == Device::gpu &&
+      mxfp8_gather_mixed_available(metal::device(s.device)) &&
+      config::get("MLX_MXFP8_FUSED_SWIGLU", 1);
+}
+
+void fast::GatherQMMSwiGLU::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  auto& s = stream();
+  auto& d = metal::device(s.device);
+  auto aligned = [&](const array& a, int bytes) {
+    if (a.flags().row_contiguous && a.offset() % bytes == 0) {
+      return a;
+    }
+    auto copy = contiguous_copy_gpu(a, s);
+    metal::get_command_encoder(s).add_temporary(copy);
+    return copy;
+  };
+  auto x = aligned(inputs[0], 16);
+  auto w_gate = aligned(inputs[1], 16);
+  auto scales_gate = ensure_row_contiguous(inputs[2], d, s);
+  auto w_up = aligned(inputs[3], 16);
+  auto scales_up = ensure_row_contiguous(inputs[4], d, s);
+  auto indices = ensure_row_contiguous(inputs[5], d, s);
+  const bool gather_lhs = inputs.size() == 7;
+  auto lhs = gather_lhs ? ensure_row_contiguous(inputs[6], d, s) : indices;
+  auto& out = outputs[0];
+  out.set_data(allocator::malloc(out.nbytes()));
+  const int M = indices.size();
+  const int N = out.shape(-1);
+  const int K = x.shape(-1);
+  const int E = w_gate.shape(0);
+  constexpr int bn = 32;
+  const int bm = M / E < 64 ? 32 : 64;
+  auto [tiles, swizzle_log] =
+      make_mxfp8_gather_tiles(indices, M, E, N, bm, d, s);
+  std::string name;
+  concatenate(
+      name, "mxfp8_gather_qmm_rhs_swiglu_bm_", bm, "_bn_32_lhs_", gather_lhs);
+  auto kernel = get_qmm_nax_kernel(
+      d,
+      name,
+      get_template_definition(name, "fp_gather_qmm_rhs_swiglu", bm, gather_lhs),
+      "mxfp8");
+  auto& encoder = metal::get_command_encoder(s);
+  encoder.set_compute_pipeline_state(kernel);
+  encoder.set_input_array(x, 0);
+  encoder.set_input_array(w_gate, 1);
+  encoder.set_input_array(scales_gate, 2);
+  encoder.set_input_array(w_up, 3);
+  encoder.set_input_array(tiles, 4);
+  encoder.set_output_array(out, 5);
+  encoder.set_input_array(scales_up, 6);
+  encoder.set_bytes(N, 7);
+  encoder.set_bytes(K, 8);
+  encoder.set_input_array(lhs, 9);
+  encoder.set_bytes(swizzle_log, 10);
+  encoder.dispatch_threadgroups(
+      mxfp8_gather_grid(N, bn, tiles, swizzle_log), mxfp8_gather_group(bm));
+}
+#endif
+
 void gather_qmm_rhs_nax(
     const array& x_,
     const array& w_,
     const array& scales_,
     const std::optional<array>& biases_,
     const std::optional<array>& global_scale,
+    const array& lhs_indices,
     const array& indices_,
     array& out,
     bool transpose,
@@ -2054,9 +2203,29 @@ void gather_qmm_rhs_nax(
     return ensure_row_contiguous(new_x, d, s);
   };
 
-  // Normalize the input arrays
-  array x = broadcast_with_indices(x_);
+  const int E = w_.size() / w_.shape(-1) / w_.shape(-2);
+  const int routes_per_expert = M / E;
+  const bool enough_routes =
+      routes_per_expert >= 16 || (M >= 1024 && routes_per_expert >= 8);
+  const bool staged_candidate = mode == "mxfp8" && transpose && K > 0 &&
+      K % 32 == 0 && enough_routes &&
+      (x_.dtype() == bfloat16 || x_.dtype() == float16) &&
+      d.get_architecture_gen() == 17 && d.get_architecture().back() == 'd';
+
+  // Read broadcast LHS rows by index when the staged kernel can use them.
+  const bool indexed = staged_candidate && x_.size() / K != indices.size();
+  array x =
+      indexed ? ensure_row_contiguous(x_, d, s) : broadcast_with_indices(x_);
+  const bool gather_lhs = indexed && x.offset() % 8 == 0;
+  if (indexed && !gather_lhs) {
+    x = broadcast_with_indices(x_);
+  }
+
   array w = ensure_row_contiguous(w_, d, s);
+  if (staged_candidate && w.offset() % 16 != 0) {
+    w = contiguous_copy_gpu(w, s);
+    metal::get_command_encoder(s).add_temporary(w);
+  }
   array scales = ensure_row_contiguous(scales_, d, s);
   std::optional<array> biases;
   if (biases_) {
@@ -2068,49 +2237,61 @@ void gather_qmm_rhs_nax(
   }
 
   // Use smaller bm for many experts and few tokens.
-  int E = w.size() / w.shape(-1) / w.shape(-2);
-  int bm = (M / E < 64) ? 32 : 64;
+  int bm = (routes_per_expert < 64) ? 32 : 64;
   int bn = 64, bk = 64;
   int wm = 2, wn = 2;
 
   const bool align_N = (N % bn) == 0;
   const bool align_K = (K % bk) == 0;
   const int grid_rows = std::min<size_t>(M, ceildiv(M, bm) + E - 1);
-  if (mode == "mxfp8" && transpose && align_N && align_K && E <= 256 &&
-      M / E >= 16 && (x.dtype() == bfloat16 || x.dtype() == float16) &&
-      d.get_architecture_gen() == 17 && d.get_architecture().back() == 'd') {
+  if (staged_candidate && x.offset() % 8 == 0) {
+    auto [tiles, swizzle_log] =
+        make_mxfp8_gather_tiles(indices, M, E, N, bm, d, s);
     auto& encoder = metal::get_command_encoder(s);
-    array tiles({grid_rows, 4}, int32, nullptr, {});
-    tiles.set_data(allocator::malloc(tiles.nbytes()));
-    encoder.add_temporary(tiles);
 
-    auto tiles_name = "mxfp8_gather_qmm_rhs_tiles_bm_" + std::to_string(bm);
-    auto tiles_kernel = get_qmm_nax_kernel(
-        d,
-        tiles_name,
-        get_template_definition(tiles_name, "fp_gather_qmm_rhs_tiles", bm),
-        mode);
-    encoder.set_compute_pipeline_state(tiles_kernel);
-    encoder.set_input_array(indices, 0);
-    encoder.set_output_array(tiles, 1);
-    encoder.set_bytes(M, 2);
-    encoder.set_bytes(E, 3);
-    encoder.set_bytes(grid_rows, 4);
-    encoder.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+#ifdef MLX_METAL_MXFP8_MATMUL
+    if (x.dtype() == bfloat16 && align_N && (K == 512 || K == 2048) &&
+        N <= 4096 && (gather_lhs || x.offset() % 16 == 0) &&
+        w.offset() % 128 == 0 && scales.offset() % 128 == 0 &&
+        mxfp8_gather_mixed_available(d) &&
+        config::get("MLX_MXFP8_GATHER_MIXED", 0)) {
+      return dispatch_mxfp8_gather_mixed(
+          gather_lhs ? broadcast_with_indices(x_) : x,
+          w,
+          scales,
+          tiles,
+          out,
+          N,
+          K,
+          bm,
+          d,
+          s);
+    }
+#endif
 
+    const auto lhs =
+        gather_lhs ? ensure_row_contiguous(lhs_indices, d, s) : indices;
     auto type_string = get_type_string(x.dtype());
     std::string staged_name;
     concatenate(
-        staged_name, "mxfp8_gather_qmm_rhs_staged_", type_string, "_bm_", bm);
-    auto staged_kernel = get_qmm_nax_kernel_wrapped(
+        staged_name,
+        "mxfp8_gather_qmm_rhs_staged_",
+        type_string,
+        "_bm_",
+        bm,
+        align_N ? "_bn_64" : "_bn_64_tail",
+        gather_lhs ? "_lhs_1" : "");
+    auto staged_kernel = get_qmm_nax_kernel(
         d,
         staged_name,
-        "gather_qmm_rhs_staged",
-        mode,
-        type_string,
-        group_size,
-        bits,
-        bm);
+        get_template_definition(
+            staged_name,
+            "fp_gather_qmm_rhs_staged",
+            type_string,
+            bm,
+            align_N,
+            gather_lhs),
+        mode);
     encoder.set_compute_pipeline_state(staged_kernel);
     encoder.set_input_array(x, 0);
     encoder.set_input_array(w, 1);
@@ -2119,8 +2300,10 @@ void gather_qmm_rhs_nax(
     encoder.set_output_array(out, 5);
     encoder.set_bytes(N, 7);
     encoder.set_bytes(K, 8);
+    encoder.set_input_array(lhs, 9);
+    encoder.set_bytes(swizzle_log, 10);
     encoder.dispatch_threadgroups(
-        MTL::Size(N / bn, grid_rows, 1), MTL::Size(32, wn, wm));
+        mxfp8_gather_grid(N, bn, tiles, swizzle_log), mxfp8_gather_group(bm));
     return;
   }
 
@@ -2209,6 +2392,7 @@ void gather_qmm_rhs(
     const array& scales_,
     const std::optional<array>& biases_,
     const std::optional<array>& global_scale,
+    const array& lhs_indices,
     const array& indices_,
     array& out,
     bool transpose,
@@ -2228,6 +2412,7 @@ void gather_qmm_rhs(
         /* const array& scales_ = */ scales_,
         /* const std::optional<array>& biases_ = */ biases_,
         /* const std::optional<array>& global_scale = */ global_scale,
+        /* const array& lhs_indices = */ lhs_indices,
         /* const array& indices_ = */ indices_,
         /* array& out = */ out,
         /* bool transpose = */ transpose,
@@ -2642,6 +2827,7 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         scales,
         biases,
         global_scale,
+        lhs_indices,
         rhs_indices,
         out,
         transpose_,
@@ -2656,7 +2842,8 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  if (mode_ == QuantizationMode::Mxfp8 && transpose_ && M == 1 && B <= 32 &&
+  // The coalesced kernel uses one independent grid slice per route.
+  if (mode_ == QuantizationMode::Mxfp8 && transpose_ && M == 1 && B <= 64 &&
       rhs_indices.flags().row_contiguous &&
       use_mxfp8_qmv_coalesced(x, w, scales, K, d)) {
     mxfp8_gather_qmv_coalesced(
@@ -2898,6 +3085,7 @@ void GatherQQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
           scales_w,
           std::nullopt,
           global_scale_w,
+          lhs_indices,
           rhs_indices,
           out,
           true,

@@ -379,7 +379,7 @@ void CommandEncoder::set_input_array(
     int idx,
     int64_t offset /* = 0 */) {
   if (all_inputs_.insert(a.buffer().ptr()).second) {
-    buffer_sizes_ += a.data_size();
+    buffer_sizes_ += a.data_size() * a.itemsize();
   }
 #ifndef NDEBUG
   if (a.data_shared_ptr()->is_owned()) {
@@ -566,8 +566,6 @@ void CommandEncoder::wait_event(Event event, uint64_t value) {
 
 bool CommandEncoder::needs_commit() const {
   auto [max_ops, max_mb] = device_.get_default_max_ops_mb_per_buffer();
-  max_ops = env::max_ops_per_buffer(max_ops);
-  max_mb = env::max_mb_per_buffer(max_mb);
   return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
 }
 
@@ -706,18 +704,20 @@ Device::Device() : device_(load_device()), residency_sets_(device_.get()) {
       max_mb_per_buffer_ = 40;
       break;
     case 's': // max
-      max_ops_per_buffer_ = 50;
-      max_mb_per_buffer_ = 50;
+      max_ops_per_buffer_ = 512;
+      max_mb_per_buffer_ = 2048;
       break;
     case 'd': // ultra
-      max_ops_per_buffer_ = 50;
-      max_mb_per_buffer_ = 50;
+      max_ops_per_buffer_ = 1024;
+      max_mb_per_buffer_ = 4096;
       break;
     default: // default to medium
       max_ops_per_buffer_ = 40;
       max_mb_per_buffer_ = 40;
       break;
   }
+  max_ops_per_buffer_ = env::max_ops_per_buffer(max_ops_per_buffer_);
+  max_mb_per_buffer_ = env::max_mb_per_buffer(max_mb_per_buffer_);
 }
 
 Device::~Device() = default;

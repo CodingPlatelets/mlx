@@ -57,7 +57,7 @@ build_kernel(rms_norm)
 build_kernel(rope)
 build_kernel(scaled_dot_product_attention sdpa_blocked.h sdpa_vector.h)
 build_kernel(scaled_dot_product_attention_vjp)
-build_kernel(gated_delta_update gated_delta_update.h)
+build_kernel(gated_delta_update gated_delta_update.h gated_delta_decay.h)
 build_kernel(gated_delta_update_vjp gated_delta_update_vjp.h)
 if(MLX_METAL_VERSION GREATER_EQUAL 320)
   build_kernel(fence)
@@ -176,10 +176,9 @@ if(NOT MLX_METAL_JIT)
     build_kernel(steel/gemm/kernels/steel_gemm_thin_nax ${STEEL_NAX_HEADERS})
 
     build_kernel(quantized_nax quantized_nax.h ${STEEL_NAX_HEADERS})
-    build_kernel(gated_delta_update_nax gated_delta_update_nax.h
-                 gated_delta_nax_ops.h ${STEEL_NAX_HEADERS})
-    build_kernel(gated_delta_update_nax_vjp gated_delta_update_nax_vjp.h
-                 gated_delta_nax_ops.h ${STEEL_NAX_HEADERS})
+    build_kernel(
+      gated_delta_update_nax gated_delta_update_nax.h gated_delta_nax_ops.h
+      gated_delta_decay.h gated_delta_layout.h ${STEEL_NAX_HEADERS})
     build_kernel(fp_quantized_nax fp4.h fp8.h fp_quantized_nax.h
                  ${STEEL_NAX_HEADERS})
 

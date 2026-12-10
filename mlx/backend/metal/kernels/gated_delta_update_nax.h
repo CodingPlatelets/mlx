@@ -1,6 +1,8 @@
 // Copyright © 2026 Apple Inc.
 #pragma once
 
+#include "mlx/backend/metal/kernels/gated_delta_decay.h"
+#include "mlx/backend/metal/kernels/gated_delta_layout.h"
 #include "mlx/backend/metal/kernels/gated_delta_nax_ops.h"
 
 using namespace metal;
@@ -21,12 +23,7 @@ using GdnPair = mlx::steel::NAXTile<float, 1, 2>;
 template <int Dk>
 using GdnState = mlx::steel::NAXTile<float, 1, Dk / 16>;
 
-template <int C>
-struct GatedDeltaChunkData {
-  STEEL_CONST int matrix_size = C * (C + (C == 16 ? 4 : 16)) / 2;
-  STEEL_CONST int rows_offset = 2 * matrix_size + (C == 16 ? 4 : 0);
-  STEEL_CONST int record_size = rows_offset + 4 * C;
-};
+using mlx::gdn::GatedDeltaChunkData;
 
 METAL_FUNC short gated_delta_causal_row4(short row, short col) {
   const short group = row / 4;
@@ -102,15 +99,6 @@ METAL_FUNC GdnTile gated_delta_identity_nax() {
   return identity;
 }
 
-// Six low bits count negative gates. The upper bits count zero gates.
-METAL_FUNC float gated_delta_decay(float log_product, uint gates) {
-  if (gates >= 64) {
-    return 0.0f;
-  }
-  const float magnitude = metal::fast::exp(log_product);
-  return (gates & 1) ? -magnitude : magnitude;
-}
-
 METAL_FUNC float
 gated_delta_interval_decay(short row, short col, float prefix, uint gates) {
   const float row_prefix = simd_shuffle(prefix, ushort(row));
@@ -122,7 +110,7 @@ gated_delta_interval_decay(short row, short col, float prefix, uint gates) {
       : 0.0f;
 }
 
-template <int C, int Row, int Col>
+template <int C, int Row, int Col, bool Guarded>
 METAL_FUNC GdnTile gated_delta_lower_nax(
     const threadgroup float* gram,
     float beta,
@@ -137,7 +125,8 @@ METAL_FUNC GdnTile gated_delta_lower_nax(
     const short col = Col + coord.x;
     const float row_beta = simd_shuffle(beta, ushort(row));
     const float decay = gated_delta_interval_decay(row, col, prefix, gates);
-    AT_NAX(lower, i) = col < row && decay != 0.0f
+    AT_NAX(lower, i) =
+        col < row && decay != 0.0f && (!Guarded || row_beta != 0.0f)
         ? -row_beta * (decay * AT_NAX(lower, i))
         : 0.0f;
   }
@@ -149,6 +138,7 @@ METAL_FUNC ushort gated_delta_fragment_lane(short row, short col) {
   return ((row & 4) << 2) | ((row & 3) << 1) | (col & 8) | ((col >> 2) & 1);
 }
 
+template <bool Guarded>
 METAL_FUNC void gated_delta_eliminate_nax(
     thread GdnTile& inverse,
     const thread GdnTile& lower,
@@ -163,8 +153,15 @@ METAL_FUNC void gated_delta_eliminate_nax(
   const auto scale =
       simd_shuffle(column, gated_delta_fragment_lane(coord.y, pivot));
   thread auto& dst = inverse.frag_at(0, 0);
-  dst.lo = fma(float4(scale.x), pivot_row, dst.lo);
-  dst.hi = fma(float4(scale.y), pivot_row, dst.hi);
+  const auto lo = fma(float4(scale.x), pivot_row, dst.lo);
+  const auto hi = fma(float4(scale.y), pivot_row, dst.hi);
+  if constexpr (Guarded) {
+    dst.lo = select(lo, dst.lo, scale.x == 0.0f);
+    dst.hi = select(hi, dst.hi, scale.y == 0.0f);
+  } else {
+    dst.lo = lo;
+    dst.hi = hi;
+  }
 }
 
 template <int C>
@@ -187,13 +184,51 @@ METAL_FUNC void gated_delta_store_coeff_nax(
   }
   if constexpr (C == 16) {
     gated_delta_store_causal16(inverse, dst);
-    gated_delta_store_causal16(qk, dst + GatedDeltaChunkData<C>::matrix_size);
+    gated_delta_store_causal16(qk, dst + GatedDeltaChunkData<C>::matrix_size());
   } else {
     const short ld = r == 0 ? 16 : C;
     const short block = r * 16 + c;
     inverse.store(dst + block, ld);
-    qk.store(dst + GatedDeltaChunkData<C>::matrix_size + block, ld);
+    qk.store(dst + GatedDeltaChunkData<C>::matrix_size() + block, ld);
   }
+}
+
+template <int C, bool Guarded>
+METAL_FUNC void gated_delta_solve_nax(
+    const threadgroup float* gram,
+    device float* dst,
+    float beta,
+    float prefix,
+    uint gates) {
+  const auto lower0 =
+      gated_delta_lower_nax<C, 0, 0, Guarded>(gram, beta, prefix, gates);
+  GdnTile inverse0 = gated_delta_identity_nax();
+  // Forward substitution keeps the inverse in FP32.
+  STEEL_PRAGMA_UNROLL
+  for (short pivot = 0; pivot < 15; ++pivot) {
+    gated_delta_eliminate_nax<Guarded>(inverse0, lower0, inverse0, pivot);
+  }
+  if constexpr (C == 32) {
+    const auto lower_cross =
+        gated_delta_lower_nax<C, 16, 0, Guarded>(gram, beta, prefix, gates);
+    GdnTile cross;
+    cross.clear();
+    STEEL_PRAGMA_UNROLL
+    for (short pivot = 0; pivot < 16; ++pivot) {
+      gated_delta_eliminate_nax<Guarded>(cross, lower_cross, inverse0, pivot);
+    }
+    const auto lower1 =
+        gated_delta_lower_nax<C, 16, 16, Guarded>(gram, beta, prefix, gates);
+    GdnTile inverse1 = gated_delta_identity_nax();
+    STEEL_PRAGMA_UNROLL
+    for (short pivot = 0; pivot < 15; ++pivot) {
+      gated_delta_eliminate_nax<Guarded>(cross, lower1, cross, pivot);
+      gated_delta_eliminate_nax<Guarded>(inverse1, lower1, inverse1, pivot);
+    }
+    gated_delta_store_coeff_nax<C>(cross, gram, dst, prefix, gates, 16, 0);
+    gated_delta_store_coeff_nax<C>(inverse1, gram, dst, prefix, gates, 16, 16);
+  }
+  gated_delta_store_coeff_nax<C>(inverse0, gram, dst, prefix, gates, 0, 0);
 }
 
 template <typename InT, int Dk, int Hk, int Hv, int C>
@@ -211,9 +246,9 @@ METAL_FUNC void gated_delta_prepare_nax(
   const uint b = pos.z / Hk;
   const uint hk = pos.z % Hk;
   const uint hv = hk * 2 + simdgroup;
-  const uint n = b * Hv + hv;
+  const size_t n = size_t(b) * Hv + hv;
   const uint chunk = pos.y / 2;
-  const int t = chunk * C;
+  const int t = int(chunk) * C;
   const short rows = min(T - t, C);
   const int n_chunks = 1 + (T - 1) / C;
   const size_t token = size_t(b) * T + t;
@@ -226,60 +261,41 @@ METAL_FUNC void gated_delta_prepare_nax(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const float gate = lane < uint(rows) ? g[lane * Hv] : 1.0f;
-  const float prefix =
-      simd_prefix_inclusive_sum(gate == 0 ? 0.0f : metal::fast::log(abs(gate)));
-  const uint gates =
-      simd_prefix_inclusive_sum(gate == 0 ? 64u : uint(gate < 0));
+  const auto [prefix, gates] = gated_delta_decay_prefix(gate);
   const float beta_t = lane < uint(rows) ? beta[lane * Hv] : 0.0f;
-  constexpr int matrix_size = GatedDeltaChunkData<C>::matrix_size;
-  constexpr int record_size = GatedDeltaChunkData<C>::record_size;
-  auto dst = chunks + (size_t(n) * n_chunks + chunk) * record_size;
+  constexpr int matrix_size = GatedDeltaChunkData<C>::matrix_size();
+  constexpr int record_size = GatedDeltaChunkData<C>::record_size();
+  auto dst = chunks + (n * n_chunks + chunk) * record_size;
 
-  const auto lower0 =
-      gated_delta_lower_nax<C, 0, 0>(gram, beta_t, prefix, gates);
-  GdnTile inverse0 = gated_delta_identity_nax();
-  // Forward substitution keeps the inverse in FP32 throughout the solve.
-  STEEL_PRAGMA_UNROLL
-  for (short pivot = 0; pivot < 15; ++pivot) {
-    gated_delta_eliminate_nax(inverse0, lower0, inverse0, pivot);
+  // The Gram diagonal bounds the solve and allows for normalized BF16 rounding.
+  const bool bounded_solve = simd_all(
+      lane >= uint(rows) ||
+      (gram[lane * (C + 1)] <= 2.0f && abs(beta_t) <= 1.0f &&
+       abs(gate) <= 1.0f));
+  if (bounded_solve) {
+    gated_delta_solve_nax<C, false>(gram, dst, beta_t, prefix, gates);
+  } else {
+    gated_delta_solve_nax<C, true>(gram, dst, beta_t, prefix, gates);
   }
-  if constexpr (C == 32) {
-    const auto lower_cross =
-        gated_delta_lower_nax<C, 16, 0>(gram, beta_t, prefix, gates);
-    GdnTile cross;
-    cross.clear();
-    STEEL_PRAGMA_UNROLL
-    for (short pivot = 0; pivot < 16; ++pivot) {
-      gated_delta_eliminate_nax(cross, lower_cross, inverse0, pivot);
-    }
-    const auto lower1 =
-        gated_delta_lower_nax<C, 16, 16>(gram, beta_t, prefix, gates);
-    GdnTile inverse1 = gated_delta_identity_nax();
-    STEEL_PRAGMA_UNROLL
-    for (short pivot = 0; pivot < 15; ++pivot) {
-      gated_delta_eliminate_nax(cross, lower1, cross, pivot);
-      gated_delta_eliminate_nax(inverse1, lower1, inverse1, pivot);
-    }
-    gated_delta_store_coeff_nax<C>(cross, gram, dst, prefix, gates, 16, 0);
-    gated_delta_store_coeff_nax<C>(inverse1, gram, dst, prefix, gates, 16, 16);
-  }
-  gated_delta_store_coeff_nax<C>(inverse0, gram, dst, prefix, gates, 0, 0);
 
   const float last = simd_shuffle(prefix, C - 1);
   const uint last_gates = simd_shuffle(gates, C - 1);
+  const float entry = gated_delta_decay(prefix, gates);
+  const float exit = gated_delta_decay(last - prefix, last_gates - gates);
+  const bool guarded = !bounded_solve || simd_any(
+      lane < uint(rows) && (entry == 0.0f || exit == 0.0f || beta_t == 0.0f));
   if constexpr (C == 16) {
     if (lane == 0) {
       *reinterpret_cast<device float4*>(dst + 2 * matrix_size) = float4(0);
     }
   }
   if (lane < C) {
-    auto row_data =
-        reinterpret_cast<device float4*>(dst + GatedDeltaChunkData<C>::rows_offset);
+    auto row_data = reinterpret_cast<device float4*>(
+        dst + GatedDeltaChunkData<C>::rows_offset());
+    // Row 0 carries the total decay. Row 1 carries the chunk-wide mask flag.
+    const float total_decay = gated_delta_decay(last, last_gates);
     row_data[lane] = float4(
-        gated_delta_decay(prefix, gates),
-        gated_delta_decay(last - prefix, last_gates - gates),
-        beta_t,
-        gated_delta_decay(last, last_gates));
+        entry, exit, beta_t, lane == 0 ? total_decay : float(guarded));
   }
 }
 
@@ -314,8 +330,8 @@ METAL_FUNC void gated_delta_load_rows(
       last = float4(*reinterpret_cast<const device InputVec*>(
           src + (coord.y + second) * stride + col));
     }
-    tile.template frag_at<0, f.value>() =
-        Fragment(first.x, first.y, first.z, first.w, last.x, last.y, last.z, last.w);
+    tile.template frag_at<0, f.value>() = Fragment(
+        first.x, first.y, first.z, first.w, last.x, last.y, last.z, last.w);
   });
 }
 
@@ -327,10 +343,9 @@ METAL_FUNC void gated_delta_load_coeff(
   if constexpr (C == 16) {
     const auto p = mlx::steel::BaseNAXFrag::get_coord();
     constexpr short second = mlx::steel::BaseNAXFrag::kElemRowsJump;
-    constexpr short zero = 2 * GatedDeltaChunkData<C>::matrix_size;
-    const short first_offset = p.x / 4 <= p.y / 4
-        ? offset + gated_delta_causal_row4(p.y, p.x)
-        : zero;
+    constexpr short zero = 2 * GatedDeltaChunkData<C>::matrix_size();
+    const short first_offset =
+        p.x / 4 <= p.y / 4 ? offset + gated_delta_causal_row4(p.y, p.x) : zero;
     const short last_offset = p.x / 4 <= (p.y + second) / 4
         ? offset + gated_delta_causal_row4(p.y + second, p.x)
         : zero;
@@ -350,12 +365,18 @@ METAL_FUNC GdnTile::frag_type gated_delta_row_coefficients(float2 rows) {
       rows.x, rows.x, rows.x, rows.x, rows.y, rows.y, rows.y, rows.y);
 }
 
-template <typename Tile>
+template <bool Guarded, typename Tile>
 METAL_FUNC void gated_delta_scale_nax(
     thread Tile& tile,
     typename Tile::frag_type scale) {
   mlx::steel::const_for_loop<0, Tile::kNumFrags, 1>([&](auto f) {
-    tile.template frag_at<0, f.value>() *= scale;
+    thread auto& frag = tile.template frag_at<0, f.value>();
+    if constexpr (Guarded) {
+      frag.lo = select(frag.lo * scale.lo, float4(0), scale.lo == 0.0f);
+      frag.hi = select(frag.hi * scale.hi, float4(0), scale.hi == 0.0f);
+    } else {
+      frag *= scale;
+    }
   });
 }
 
@@ -374,7 +395,7 @@ METAL_FUNC GdnTile::frag_type gated_delta_round_nax(GdnTile::frag_type value) {
       select(bits.hi, nearest.hi, roundable.hi)));
 }
 
-template <typename Tile>
+template <bool Guarded, typename Tile>
 METAL_FUNC Tile gated_delta_split_nax(thread Tile& tile) {
   using Bits = metal::vec<uint, Tile::kElemsPerFrag>;
   using Fragment = typename Tile::frag_type;
@@ -383,20 +404,32 @@ METAL_FUNC Tile gated_delta_split_nax(thread Tile& tile) {
     thread auto& frag = tile.template frag_at<0, f.value>();
     const auto value = frag;
     const auto bits = as_type<Bits>(value);
-    frag = as_type<Fragment>(bits & ~gated_delta_nax_low_bits);
-    roundoff.template frag_at<0, f.value>() = value - frag;
+    const auto high = as_type<Fragment>(bits & ~gated_delta_nax_low_bits);
+    thread auto& low = roundoff.template frag_at<0, f.value>();
+    if constexpr (Guarded) {
+      const auto finite = (bits & 0x7fffffffu) < 0x7f800000u;
+      frag = Fragment(
+          select(value.lo, high.lo, finite.lo),
+          select(value.hi, high.hi, finite.hi));
+      low = Fragment(
+          select(float4(0), value.lo - high.lo, finite.lo),
+          select(float4(0), value.hi - high.hi, finite.hi));
+    } else {
+      frag = high;
+      low = value - high;
+    }
   });
   return roundoff;
 }
 
 // Include the two first-order terms discarded by the relaxed product.
-template <typename Tile>
+template <bool Guarded, typename Tile>
 METAL_FUNC void gated_delta_apply_inverse_nax(
     thread GdnTile& delta,
     Tile coeff,
     Tile residual) {
-  const auto coeff_low = gated_delta_split_nax(coeff);
-  const auto residual_low = gated_delta_split_nax(residual);
+  const auto coeff_low = gated_delta_split_nax<Guarded>(coeff);
+  const auto residual_low = gated_delta_split_nax<Guarded>(residual);
   delta.clear();
   if constexpr (Tile::kNumFrags == 1) {
     MMA16x16x16(delta, 0, coeff, false, 0, residual_low, false, 0);
@@ -413,7 +446,7 @@ METAL_FUNC void gated_delta_apply_inverse_nax(
   }
 }
 
-template <typename InT, int Dk, int Dv, int Hk, int Hv, bool Bounded>
+template <typename InT, int Dk, int Dv, int Hk, int Hv, bool Bounded, bool Guarded>
 METAL_FUNC void gated_delta_project_nax(
     const device InT* q,
     const device InT* k,
@@ -442,15 +475,21 @@ METAL_FUNC void gated_delta_project_nax(
     gated_delta_load_rows<Bounded>(tile, k + d, Hk * Dk, rows);
     MMA16x16x32(ks, 0, tile, false, 0, projected_state, true, 0);
     gated_delta_load_rows<Bounded>(tile, q + d, Hk * Dk, rows);
-    gated_delta_scale_nax(tile, decay);
+    gated_delta_scale_nax<Guarded>(tile, decay);
     MMA16x16x32(out, 0, tile, false, 0, projected_state, true, 0);
   });
   gated_delta_load_rows<Bounded>(residual, v, Hv * Dv, rows);
-  thread auto& panel = residual.frag_at(0, 0);
-  panel = (panel - ks.frag_at(0, 0) * decay) * betas;
+  if constexpr (Guarded) {
+    gated_delta_scale_nax<true>(ks, decay);
+    SUB_NAX(residual, residual, ks);
+    gated_delta_scale_nax<true>(residual, betas);
+  } else {
+    thread auto& panel = residual.frag_at(0, 0);
+    panel = (panel - ks.frag_at(0, 0) * decay) * betas;
+  }
 }
 
-template <typename InT, int Dk, int Hk, bool Bounded>
+template <typename InT, int Dk, int Hk, bool Bounded, bool Guarded>
 METAL_FUNC void gated_delta_update_state_nax(
     const device InT* k,
     const device float4* meta,
@@ -459,10 +498,9 @@ METAL_FUNC void gated_delta_update_state_nax(
     short rows) {
   const short row = mlx::steel::BaseNAXFrag::get_coord().y;
   const auto decay = gated_delta_row_coefficients(float2(
-      meta[row].y,
-      meta[row + mlx::steel::BaseNAXFrag::kElemRowsJump].y));
-  gated_delta_scale_nax(delta, decay);
-  const auto delta_low = gated_delta_split_nax(delta);
+      meta[row].y, meta[row + mlx::steel::BaseNAXFrag::kElemRowsJump].y));
+  gated_delta_scale_nax<Guarded>(delta, decay);
+  const auto delta_low = gated_delta_split_nax<Guarded>(delta);
   GdnPair tile;
   mlx::steel::const_for_loop<0, Dk, 32>([&](auto index) {
     constexpr int d = decltype(index)::value;
@@ -479,6 +517,7 @@ METAL_FUNC void gated_delta_propagate_nax(
     const device InT* v,
     const device float* state_in,
     const device float* chunks,
+    device float* state_cache,
     device InT* y,
     device float* state_out,
     int T,
@@ -494,23 +533,28 @@ METAL_FUNC void gated_delta_propagate_nax(
   v += (size_t(b) * T * Hv + hv) * Dv + dv;
   y += (size_t(b) * T * Hv + hv) * Dv + dv;
   const size_t state_offset = (size_t(n) * Dv + dv) * Dk;
-  constexpr int matrix_size = GatedDeltaChunkData<C>::matrix_size;
-  constexpr int record_size = GatedDeltaChunkData<C>::record_size;
+  constexpr int matrix_size = GatedDeltaChunkData<C>::matrix_size();
+  constexpr int record_size = GatedDeltaChunkData<C>::record_size();
   chunks += size_t(n) * n_chunks * record_size;
 
   GdnState<Dk> state;
   gated_delta_load_rows<false>(state, state_in + state_offset, Dk, 16);
+  if (save_state_cache) {
+    state_cache += (size_t(n) * n_chunks * Dv + dv) * Dk;
+  }
 
-  auto chunk = [&](short rows, auto bounded) __attribute__((always_inline)) {
+  auto chunk = [&](short rows, auto bounded, auto guarded)
+      __attribute__((always_inline)) {
     constexpr bool Bounds = decltype(bounded)::value;
+    constexpr bool Guarded = decltype(guarded)::value;
     const auto meta = reinterpret_cast<const device float4*>(
-        chunks + GatedDeltaChunkData<C>::rows_offset);
+        chunks + GatedDeltaChunkData<C>::rows_offset());
 
     GdnTile residual0, out0, coeff, delta0;
-    gated_delta_project_nax<InT, Dk, Dv, Hk, Hv, Bounds>(
+    gated_delta_project_nax<InT, Dk, Dv, Hk, Hv, Bounds, Guarded>(
         q, k, v, meta, state, residual0, out0, rows);
     gated_delta_load_coeff<C>(coeff, chunks, 0);
-    gated_delta_apply_inverse_nax(delta0, coeff, residual0);
+    gated_delta_apply_inverse_nax<Guarded>(delta0, coeff, residual0);
     gated_delta_load_coeff<C>(coeff, chunks, matrix_size);
     MMA16x16x16(out0, 0, coeff, false, 0, delta0, false, 0);
     if constexpr (Bounds) {
@@ -523,7 +567,7 @@ METAL_FUNC void gated_delta_propagate_nax(
     if constexpr (C == 32) {
       if (!Bounds || rows > 16) {
         GdnTile residual1, out1;
-        gated_delta_project_nax<InT, Dk, Dv, Hk, Hv, Bounds>(
+        gated_delta_project_nax<InT, Dk, Dv, Hk, Hv, Bounds, Guarded>(
             q + 16 * Hk * Dk,
             k + 16 * Hk * Dk,
             v + 16 * Hv * Dv,
@@ -536,11 +580,12 @@ METAL_FUNC void gated_delta_propagate_nax(
         operands.frag_at(0, 0) = residual0.frag_at(0, 0);
         operands.frag_at(0, 1) = residual1.frag_at(0, 0);
         gated_delta_load_rows<false>(coeffs, chunks + 16 * 16, C, 16);
-        gated_delta_apply_inverse_nax(delta1, coeffs, operands);
+        gated_delta_apply_inverse_nax<Guarded>(delta1, coeffs, operands);
 
         operands.frag_at(0, 0) = delta0.frag_at(0, 0);
         operands.frag_at(0, 1) = delta1.frag_at(0, 0);
-        gated_delta_load_rows<false>(coeffs, chunks + matrix_size + 16 * 16, C, 16);
+        gated_delta_load_rows<false>(
+            coeffs, chunks + matrix_size + 16 * 16, C, 16);
         MMA16x16x32(out1, 0, coeffs, false, 0, operands, false, 0);
         if constexpr (Bounds) {
           out1.store_rows(y + 16 * Hv * Dv, Hv * Dv, rows - 16);
@@ -550,19 +595,30 @@ METAL_FUNC void gated_delta_propagate_nax(
       }
     }
 
-    gated_delta_scale_nax(state, GdnTile::frag_type(meta[0].w));
-    gated_delta_update_state_nax<InT, Dk, Hk, Bounds>(k, meta, delta0, state, rows);
+    gated_delta_scale_nax<Guarded>(state, GdnTile::frag_type(meta[0].w));
+    gated_delta_update_state_nax<InT, Dk, Hk, Bounds, Guarded>(
+        k, meta, delta0, state, rows);
     if constexpr (C == 32) {
       if (!Bounds || rows > 16) {
-        gated_delta_update_state_nax<InT, Dk, Hk, Bounds>(
+        gated_delta_update_state_nax<InT, Dk, Hk, Bounds, Guarded>(
             k + 16 * Hk * Dk, meta + 16, delta1, state, rows - 16);
       }
     }
   };
 
   int t = 0;
-  for (; t + C <= T; t += C) {
-    chunk(C, metal::false_type{});
+  for (; t <= T - C; t += C) {
+    if (save_state_cache) {
+      state.store(state_cache, Dk);
+      state_cache += Dv * Dk;
+    }
+    const auto meta = reinterpret_cast<const device float4*>(
+        chunks + GatedDeltaChunkData<C>::rows_offset());
+    if (meta[1].w == 0.0f) {
+      chunk(C, metal::false_type{}, metal::false_type{});
+    } else {
+      chunk(C, metal::false_type{}, metal::true_type{});
+    }
     q += C * Hk * Dk;
     k += C * Hk * Dk;
     v += C * Hv * Dv;
@@ -570,7 +626,10 @@ METAL_FUNC void gated_delta_propagate_nax(
     chunks += record_size;
   }
   if (t < T) {
-    chunk(T - t, metal::true_type{});
+    if (save_state_cache) {
+      state.store(state_cache, Dk);
+    }
+    chunk(T - t, metal::true_type{}, metal::true_type{});
   }
   state.store(state_out + state_offset, Dk);
 }
@@ -587,9 +646,7 @@ METAL_FUNC void gated_delta_fused_nax_legacy(
     device float* state_out,
     constant int& T,
     device float* state_cache, // [B, Hv, n_ckpt, Dv, Dk]
-    device float* chunk_mats, // [B, Hv, n_chunks, 3, 16, 16]
-    device float* chunk_delta, // [B, Hv, n_chunks, C, Dv]
-    threadgroup float* gamma_all,
+    threadgroup GatedDeltaDecay* gamma_all,
     uint3 thread_position_in_grid,
     uint3 thread_position_in_threadgroup,
     uint thread_index_in_simdgroup) {
@@ -607,29 +664,29 @@ METAL_FUNC void gated_delta_fused_nax_legacy(
 
   // set up pointers
   // g: [B, T, Hv]
-  auto g_ = g + b_idx * T * Hv;
+  auto g_ = g + size_t(b_idx) * T * Hv;
 
   // q, k: [B, T, Hk, Dk]
-  auto q_ = q + b_idx * T * Hk * Dk + hk_idx * Dk;
-  auto k_ = k + b_idx * T * Hk * Dk + hk_idx * Dk;
+  auto q_ = q + size_t(b_idx) * T * Hk * Dk + hk_idx * Dk;
+  auto k_ = k + size_t(b_idx) * T * Hk * Dk + hk_idx * Dk;
 
   // v, y: [B, T, Hv, Dv]
-  y += b_idx * T * Hv * Dv + hv_idx * Dv;
-  auto v_ = v + b_idx * T * Hv * Dv + hv_idx * Dv;
-  auto beta_ = beta + b_idx * T * Hv;
+  y += size_t(b_idx) * T * Hv * Dv + hv_idx * Dv;
+  auto v_ = v + size_t(b_idx) * T * Hv * Dv + hv_idx * Dv;
+  auto beta_ = beta + size_t(b_idx) * T * Hv;
 
   // state_in, state_out: [B, Hv, Dv, Dk]
-  auto i_state = state_in + (n * Dv + dv_idx) * Dk;
-  auto o_state = state_out + (n * Dv + dv_idx) * Dk;
+  auto i_state = state_in + (size_t(n) * Dv + dv_idx) * Dk;
+  auto o_state = state_out + (size_t(n) * Dv + dv_idx) * Dk;
 
-  const int n_chunks = (T + C - 1) / C;
-  const int n_ckpt = (n_chunks + Ckpt - 1) / Ckpt;
-  auto c_state = state_cache + (n * n_ckpt * Dv + dv_idx) * Dk;
+  device float* c_state = nullptr;
+  if (save_state_cache) {
+    const int n_chunks = 1 + (T - 1) / C;
+    const int n_ckpt = 1 + (n_chunks - 1) / Ckpt;
+    c_state = state_cache + (size_t(n) * n_ckpt * Dv + dv_idx) * Dk;
+  }
 
-  auto o_chunk_mats = chunk_mats + n * n_chunks * 3 * 256;
-  auto o_chunk_delta = chunk_delta + n * n_chunks * C * Dv + dv_idx;
-
-  threadgroup float* gamma = gamma_all + sg_id * C;
+  threadgroup GatedDeltaDecay* gamma = gamma_all + sg_id * C;
 
   float beta_fm[2];
 
@@ -646,19 +703,9 @@ METAL_FUNC void gated_delta_fused_nax_legacy(
   mlx::steel::NAXTile<float, 1, 1> tmp_tile;
   mlx::steel::NAXTile<float, 1, 1> QKt_tile;
   mlx::steel::NAXTile<float, 1, 1> out_tile;
-  mlx::steel::NAXTile<float, 1, 1> Tinv_tile, P;
+  GdnTile Tinv_tile;
 
   mlx::steel::NAXTile<float, 1, 1> KKtK_tile, KKt_tile;
-
-  mlx::steel::NAXTile<float, 1, 1> I_tile;
-  STEEL_PRAGMA_UNROLL
-  for (short _i = 0; _i < decltype(I_tile)::kElemsPerFrag; _i++) {
-    const short2 _c = mlx::steel::BaseNAXFrag::get_coord(_i); /* {fn, fm} */
-    const short _fn = _c.x;
-    const short _fm = _c.y;
-    AT_NAX(I_tile, _i) = (_fn == _fm) ? 1.0f : 0.0f;
-  }
-  mlx::steel::NAXTile<float, 1, 1> TMP_tile;
 
   // Which chunk process_chunk is on, so it knows whether this is a segment
   // boundary.
@@ -683,16 +730,14 @@ METAL_FUNC void gated_delta_fused_nax_legacy(
       c_state += Dv * Dk;
     }
 
-    float g_val = (thread_index_in_simdgroup < (uint)valid_rows)
-        ? metal::fast::log(
-              metal::max(
-                  float(g_[thread_index_in_simdgroup * Hv + hv_idx]), 1e-6))
-        : 0.0f;
-
-    auto gamma_val = simd_prefix_inclusive_sum(g_val);
+    const float gate = thread_index_in_simdgroup < uint(valid_rows)
+        ? g_[thread_index_in_simdgroup * Hv + hv_idx]
+        : 1.0f;
+    const auto prefix = gated_delta_decay_prefix(gate);
     if (thread_index_in_simdgroup < C) {
-      gamma[thread_index_in_simdgroup] = static_cast<float>(gamma_val);
+      gamma[thread_index_in_simdgroup] = prefix;
     }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 
     beta_fm[0] = (fm < valid_rows) ? beta_[fm * Hv + hv_idx] : 0.0f;
     const short fm1 = fm + mlx::steel::BaseNAXFrag::kElemRowsJump;
@@ -704,42 +749,41 @@ METAL_FUNC void gated_delta_fused_nax_legacy(
       MMA16x16x32(KKt_tile, 0, K_tile, false, 0, K_tile, true, 0);
     }
 
-    // KKt_raw is identical for every Dv tile of this chunk; only the first
-    // tile needs to write it out for the vjp kernel to reuse.
-    if (save_state_cache && dv_idx == 0) {
-      KKt_tile.store(o_chunk_mats, 16);
-    }
-
     KKtK_tile = KKt_tile;
-
-    SCALE_TRIEQ_NAX1(KKtK_tile, beta_fm);
-    SUB_NAX(Tinv_tile, I_tile, KKtK_tile);
     STEEL_PRAGMA_UNROLL
-    for (int step = 0; step < 15; step++) {
-      MM16x16x16(TMP_tile, 0, KKtK_tile, false, 0, Tinv_tile, false, 0);
-      SUB_NAX(Tinv_tile, I_tile, TMP_tile);
+    for (short i = 0; i < GdnTile::kElemsPerFrag; ++i) {
+      const auto coord = mlx::steel::BaseNAXFrag::get_coord(i);
+      AT_NAX(KKtK_tile, i) = coord.x < coord.y && beta_fm[i >> 2] != 0.0f
+          ? -beta_fm[i >> 2] *
+              gated_delta_scale(
+                  AT_NAX(KKtK_tile, i),
+                  gated_delta_decay(gamma[coord.y], gamma[coord.x]))
+          : 0.0f;
+    }
+    Tinv_tile = gated_delta_identity_nax();
+    STEEL_PRAGMA_UNROLL
+    for (short pivot = 0; pivot < C - 1; ++pivot) {
+      gated_delta_eliminate_nax<true>(Tinv_tile, KKtK_tile, Tinv_tile, pivot);
     }
 
-    // Same as KKt_raw: cache the pre-decay inverse before it is overwritten
-    // below by the gamma-scaled (TUinv) version.
-    if (save_state_cache && dv_idx == 0) {
-      Tinv_tile.store(o_chunk_mats + 256, 16);
-    }
-
+    const float2 entry_decay(
+        gated_delta_decay(gamma[fm]), gated_delta_decay(gamma[fm1]));
+    const auto decay = gated_delta_row_coefficients(entry_decay);
+    const auto beta_decay = gated_delta_row_coefficients(
+        float2(beta_fm[0], beta_fm[1]) * entry_decay);
     STEEL_PRAGMA_UNROLL
     for (short nn = 0; nn < Dk / 16; nn += 2) {
       load_seq(K_tile, k_ + nn * 16, Dk * Hk);
-      SCALE_BETA_NAX(K_tile, beta_fm);
+      gated_delta_scale_nax<true>(K_tile, beta_decay);
       MM16x32x16(W_tile, nn, Tinv_tile, false, 0, K_tile, false, 0);
     }
-    SCALE_ROW_NAX(W_tile, gamma)
 
-    SCALE_TRI_NAX(Tinv_tile, gamma)
     load_seq(V_tile, v_ + dv_idx, Dv * Hv);
-    SCALE_BETA_NAX(V_tile, beta_fm);
-    MM16x16x16(U_tile, 0, Tinv_tile, false, 0, V_tile, false, 0)
+    gated_delta_scale_nax<true>(
+        V_tile, gated_delta_row_coefficients(float2(beta_fm[0], beta_fm[1])));
+    MM16x16x16(U_tile, 0, Tinv_tile, false, 0, V_tile, false, 0);
 
-        WS_tile.clear();
+    WS_tile.clear();
     STEEL_PRAGMA_UNROLL
     for (short kk = 0; kk < Dk / 16; kk += 2) {
       MMA16x16x32(WS_tile, 0, W_tile, false, kk, S_tile, true, kk)
@@ -753,23 +797,19 @@ METAL_FUNC void gated_delta_fused_nax_legacy(
       load_seq(Q_tile, q_ + kk, Hk * Dk);
       load_seq(K_tile, k_ + kk, Hk * Dk);
       MMA16x16x32(QKt_tile, 0, Q_tile, false, 0, K_tile, true, 0);
-      SCALE_ROW_NAX(Q_tile, gamma);
+      gated_delta_scale_nax<true>(Q_tile, decay);
       MMA16x16x32(tmp_tile, 0, Q_tile, false, 0, S_tile, true, kk / 16);
     }
 
-    if (save_state_cache) {
-      if (dv_idx == 0) {
-        QKt_tile.store(o_chunk_mats + 512, 16);
-      }
-      // Every Dv tile stores its own slice.
-      delta_tile.store(o_chunk_delta, Dv);
-      o_chunk_mats += 3 * 256;
-      o_chunk_delta += C * Dv;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < GdnTile::kElemsPerFrag; ++i) {
+      const auto coord = mlx::steel::BaseNAXFrag::get_coord(i);
+      AT_NAX(QKt_tile, i) = coord.x <= coord.y
+          ? gated_delta_scale(
+                AT_NAX(QKt_tile, i),
+                gated_delta_decay(gamma[coord.y], gamma[coord.x]))
+          : 0.0f;
     }
-
-    // Output path runs unconditionally: the forward serves both inference and
-    // the training save, so y and state_out are always needed.
-    SCALE_TRI_NAX(QKt_tile, gamma)
     out_tile = tmp_tile;
     MMA16x16x16(out_tile, 0, QKt_tile, false, 0, delta_tile, false, 0);
 
@@ -784,11 +824,16 @@ METAL_FUNC void gated_delta_fused_nax_legacy(
       }
     }
 
-    SCALE_NAX(S_tile, metal::fast::exp(gamma[C - 1]));
+    const auto last = gamma[C - 1];
+    gated_delta_scale_nax<true>(
+        S_tile, GdnTile::frag_type(gated_delta_decay(last)));
+    const auto exit_decay = gated_delta_row_coefficients(float2(
+        gated_delta_decay(last, gamma[fm]),
+        gated_delta_decay(last, gamma[fm1])));
 
     for (int kk = 0; kk < Dk; kk += 32) {
       load_seq(K_tile, k_ + kk, Hk * Dk);
-      SCALE2_NAX(K_tile, gamma);
+      gated_delta_scale_nax<true>(K_tile, exit_decay);
       MMA16x32x16(S_tile, kk / 16, delta_tile, true, 0, K_tile, false, 0);
     }
 
@@ -796,7 +841,7 @@ METAL_FUNC void gated_delta_fused_nax_legacy(
   };
 
   int t = 0;
-  for (; t + C <= T; t += C) {
+  for (; t <= T - C; t += C) {
     process_chunk(C, metal::false_type{});
     q_ += C * Hk * Dk;
     k_ += C * Hk * Dk;
@@ -823,21 +868,21 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C, int Ckpt>
     device InT* y [[buffer(6)]],
     device float* state_out [[buffer(7)]],
     constant int& T [[buffer(8)]],
-    device float* state_cache [[buffer(9)]], // [B, Hv, n_ckpt, Dv, Dk]
-    device float* chunk_mats [[buffer(10)]], // [B, Hv, n_chunks, 3, 16, 16]
-    device float* chunk_delta [[buffer(11)]], // [B, Hv, n_chunks, C, Dv]
+    device float* state_cache
+    [[buffer(9), function_constant(save_state_cache)]],
+    device float* chunks [[buffer(10)]],
     uint3 thread_position_in_grid [[thread_position_in_grid]],
     uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
     uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
   if constexpr (Hv == 2 * Hk) {
-    if (gated_delta_nax_stage == 1) {
+    if (gated_delta_nax_stage == mlx::gdn::Prepare) {
       threadgroup float gram[2 * C * C];
       gated_delta_prepare_nax<InT, Dk, Hk, Hv, C>(
           q,
           k,
           g,
           beta,
-          chunk_mats,
+          chunks,
           gram,
           T,
           thread_position_in_grid,
@@ -845,15 +890,24 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C, int Ckpt>
           thread_position_in_threadgroup.y);
       return;
     }
-    if (gated_delta_nax_stage == 2) {
+    if (gated_delta_nax_stage == mlx::gdn::Propagate) {
       gated_delta_propagate_nax<InT, Dk, Dv, Hk, Hv, C>(
-          q, k, v, state_in, chunk_mats, y, state_out, T, thread_position_in_grid);
+          q,
+          k,
+          v,
+          state_in,
+          chunks,
+          state_cache,
+          y,
+          state_out,
+          T,
+          thread_position_in_grid);
       return;
     }
   }
 
   if constexpr (C == 16) {
-    threadgroup float gamma_all[C * 4];
+    threadgroup GatedDeltaDecay gamma_all[C * 4];
     gated_delta_fused_nax_legacy<InT, Dk, Dv, Hk, Hv, C, Ckpt>(
         q,
         k,
@@ -865,8 +919,6 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C, int Ckpt>
         state_out,
         T,
         state_cache,
-        chunk_mats,
-        chunk_delta,
         gamma_all,
         thread_position_in_grid,
         thread_position_in_threadgroup,

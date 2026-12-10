@@ -403,6 +403,31 @@ void init_fast(nb::module_& parent_module) {
       )pbdoc");
 
   m.def(
+      "gather_qmm_swiglu",
+      &mx::fast::gather_qmm_swiglu,
+      "x"_a,
+      "w_gate"_a,
+      "scales_gate"_a,
+      "w_up"_a,
+      "scales_up"_a,
+      nb::kw_only(),
+      "lhs_indices"_a = nb::none(),
+      "rhs_indices"_a = nb::none(),
+      "sorted_indices"_a = false,
+      "group_size"_a = 32,
+      "bits"_a = 8,
+      "mode"_a = "mxfp8",
+      "stream"_a = nb::none(),
+      R"pbdoc(
+      Apply SwiGLU to two gathered quantized projections.
+
+      Computes ``silu(gate) * up`` with transposed packed weights. The gather
+      arguments have the same meaning as in :func:`gather_qmm`.
+      When ``sorted_indices`` is true, the broadcast RHS indices must be
+      nondecreasing in row-major order. The LHS indices can be in any order.
+      )pbdoc");
+
+  m.def(
       "gated_delta_update",
       &mlx::core::fast::gated_delta_update,
       "q"_a,

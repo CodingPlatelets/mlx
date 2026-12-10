@@ -841,7 +841,17 @@ METAL_FUNC void mxfp8_qmv_accumulate(
   if constexpr (n == 0) {
     a = float4(inputs[size_t(m) * packs + k]);
   }
-  sums[n][m] += scale[n] * dot(decoded[n], a);
+  const float product = dot(decoded[n], a);
+  // An attenuating scale can make an overflowing unscaled dot finite.
+  if constexpr (!metal::is_same_v<T, half>) {
+    if (scale[n] < 1.0f && !isfinite(product)) {
+      sums[n][m] += dot(decoded[n], a * scale[n]);
+    } else {
+      sums[n][m] += scale[n] * product;
+    }
+  } else {
+    sums[n][m] += scale[n] * product;
+  }
   if constexpr (I + 1 < RN * M) {
     mxfp8_qmv_accumulate<T, M, RN, I + 1>(
         inputs, decoded, scale, sums, packs, k, a);

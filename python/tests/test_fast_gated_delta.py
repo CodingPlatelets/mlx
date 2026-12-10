@@ -167,6 +167,169 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
     ]
     vjp_dims = [base_dims, unaligned_dims, diff_heads, diff_heads2]
 
+    def test_gated_delta_invalid_shapes(self):
+        q = mx.zeros((2, 3, 16, 128))
+        v = mx.zeros((2, 3, 32, 128))
+        g = mx.ones(v.shape[:-1])
+        h0 = mx.zeros((2, 32, 128, 128))
+        mask = mx.ones((2, 3), dtype=mx.bool_)
+        args = (q, q, v, g, g, h0, mask)
+        cases = (
+            (0, r"\bq\b", [(2, 3, 16)]),
+            (0, "Hv .* Hk", [(2, 3, 15, 128), (2, 3, 0, 128)]),
+            (1, r"\bk\b", [
+                (2, 3, 16), (1, 3, 16, 128), (2, 2, 16, 128),
+                (2, 3, 8, 128), (2, 3, 16, 64),
+            ]),
+            (2, r"\bv\b", [(2, 3, 32), (1, 3, 32, 128), (2, 2, 32, 128)]),
+            (2, "Hv .* Hk", [(2, 3, 0, 128)]),
+            (3, r"\bg\b", [(2, 3), (1, 3, 32), (2, 2, 32), (2, 3, 16), (2, 3, 32, 64)]),
+            (4, "beta", [(2, 3, 32, 1), (1, 3, 32), (2, 2, 32), (2, 3, 16)]),
+            (5, "initial_state", [
+                (2, 32, 128), (1, 32, 128, 128), (2, 16, 128, 128),
+                (2, 32, 64, 128), (2, 32, 128, 64),
+            ]),
+            (6, "mask", [(3,), (1, 3), (2, 1), (2, 3, 1)]),
+        )
+        streams = (mx.cpu, mx.gpu) if mx.metal.is_available() else (mx.cpu,)
+        for stream in streams:
+            for index, error, shapes in cases:
+                for shape in shapes:
+                    with self.subTest(stream=stream, input=index, shape=shape):
+                        primals = list(args)
+                        primals[index] = mx.zeros(shape)
+                        with self.assertRaisesRegex(ValueError, error):
+                            mx.fast.gated_delta_update(*primals, stream=stream)
+
+    def test_gated_delta_empty_sequence(self):
+        q = mx.zeros((2, 0, 16, 128), dtype=mx.bfloat16)
+        v = mx.zeros((2, 0, 32, 128), dtype=mx.float32)
+        beta = mx.ones(v.shape[:-1])
+        state = mx.broadcast_to(
+            mx.arange(128, dtype=mx.float16), (2, 32, 128, 128)
+        ).swapaxes(-1, -2)
+        streams = (mx.cpu, mx.gpu) if mx.metal.is_available() else (mx.cpu,)
+        for stream, vector, masked in product(streams, (False, True), (False, True)):
+            g = mx.zeros((*beta.shape, 128) if vector else beta.shape)
+            mask = mx.zeros((2, 0), dtype=mx.bool_) if masked else None
+            with self.subTest(stream=stream, vector=vector, masked=masked):
+                y, hf = mx.fast.gated_delta_update(
+                    q, q, v, g, beta, state, mask, stream=stream
+                )
+                mx.eval(y, hf)
+                self.assertEqual(y.shape, v.shape)
+                self.assertEqual(y.dtype, q.dtype)
+                self.assertEqual(hf.dtype, mx.float32)
+                self.assertTrue(mx.array_equal(hf, state).item())
+                _, empty_hf = mx.fast.gated_delta_update(
+                    q, q, v, g, beta, stream=stream
+                )
+                self.assertTrue(mx.all(empty_hf == 0).item())
+                with self.assertRaisesRegex(ValueError, "initial_state"):
+                    mx.fast.gated_delta_update(
+                        q, q, v, g, beta, state[:1], mask, stream=stream
+                    )
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_gated_delta_zero_gates_across_chunks(self):
+        configs = [dict(MLX_GATED_DELTA_CHUNK=8)]
+        if mx.metal.is_nax_available():
+            configs.append(dict(MLX_GATED_DELTA_CHUNK=16, MLX_GATED_DELTA_STAGED=0))
+            configs.extend(
+                dict(
+                    MLX_GATED_DELTA_CHUNK=16,
+                    MLX_GATED_DELTA_STAGED=1,
+                    MLX_GATED_DELTA_STAGED_CHUNK=chunk,
+                )
+                for chunk in (16, 32)
+            )
+        for batch, length in product((2, 3), (8, 9, 63, 64, 65)):
+            q = mx.broadcast_to(mx.arange(256) == 0, (batch, length, 16, 256))
+            q = q.astype(mx.bfloat16)[..., ::2]
+            k = mx.contiguous((q * 0.5).transpose(0, 2, 1, 3)).transpose(0, 2, 1, 3)
+            v = mx.full((batch, length, 32, 128), 0.25, dtype=mx.bfloat16)
+            reset = 2 + mx.arange(batch)[:, None, None]
+            pos = mx.arange(length)[None, :, None]
+            g = mx.broadcast_to(mx.where(pos == reset, 0.0, 1.0), v.shape[:-1])
+            state = mx.full((batch, 32, 128, 128), 2**20, dtype=mx.float32)
+            args = (q, k, v, g, mx.full(g.shape, 0.5), state)
+            with mx.config.scoped_update(MLX_GATED_DELTA_CHUNK=1):
+                y_ref, hf_ref = mx.fast.gated_delta_update(*args, stream=mx.gpu)
+                mx.eval(y_ref, hf_ref)
+            for config in configs:
+                with self.subTest(batch=batch, length=length, config=config):
+                    with mx.config.scoped_update(**config):
+                        y, hf = mx.fast.gated_delta_update(*args, stream=mx.gpu)
+                        mx.eval(y, hf)
+                    post_reset = pos[..., None] >= reset[..., None]
+                    actual = mx.where(post_reset, y, 0)
+                    expected = mx.where(post_reset, y_ref, 0)
+                    self.assertEqualArray(actual, expected, atol=2e-3, rtol=0)
+                    self.assertEqualArray(hf, hf_ref, atol=2e-3, rtol=0)
+
+    @unittest.skipUnless(mx.metal.is_nax_available(), "requires NAX")
+    def test_gated_delta_staged_reset_masks_overflowing_gram(self):
+        shape = (1, 65, 16, 128)
+        q = mx.zeros(shape, dtype=mx.bfloat16)
+        k = mx.full(shape, 2.0**65, dtype=mx.bfloat16)
+        v = mx.zeros((1, 65, 32, 128), dtype=mx.bfloat16)
+        g = mx.zeros(v.shape[:-1])
+        h0 = mx.full((1, 32, 128, 128), 2.0**65)
+        for chunk in (16, 32):
+            with self.subTest(chunk=chunk):
+                with mx.config.scoped_update(
+                    MLX_GATED_DELTA_CHUNK=16,
+                    MLX_GATED_DELTA_STAGED=1,
+                    MLX_GATED_DELTA_STAGED_CHUNK=chunk,
+                ):
+                    y, hf = mx.fast.gated_delta_update(
+                        q, k, v, g, mx.ones_like(g), h0, stream=mx.gpu
+                    )
+                    mx.eval(y, hf)
+                self.assertTrue(mx.all(y == 0).item())
+                self.assertTrue(mx.all(hf == 0).item())
+
+    @unittest.skipUnless(mx.metal.is_nax_available(), "requires NAX")
+    def test_gated_delta_staged_bfloat16_vjp(self):
+        rng = mx.random.key(91)
+        shape = (2, 65, 16, 128)
+        q = (mx.random.normal(shape, key=rng) * 0.01).astype(mx.bfloat16)
+        k = q * 2
+        v = mx.full((2, 65, 32, 128), 0.125, dtype=mx.bfloat16)
+        g = mx.broadcast_to(
+            mx.where((mx.arange(65)[None, :, None] % 15) == 2, 0.0, 0.95),
+            v.shape[:-1],
+        )
+        h0 = mx.full((2, 32, 128, 128), 0.5, dtype=mx.float32)
+        args = (q, k, v, g, mx.full(g.shape, 0.25), h0)
+        cotangents = (mx.full_like(v, 0.01), mx.full_like(h0, 0.01))
+
+        def run(chunk, fallback):
+            with mx.config.scoped_update(
+                MLX_GATED_DELTA_CHUNK=16,
+                MLX_GATED_DELTA_STAGED=1,
+                MLX_GATED_DELTA_STAGED_CHUNK=chunk,
+                MLX_GATED_DELTA_VJP_FALLBACK=fallback,
+            ):
+                outputs, grads = mx.vjp(
+                    lambda *args: mx.fast.gated_delta_update(*args, stream=mx.gpu),
+                    args,
+                    cotangents,
+                )
+                mx.eval(outputs, grads)
+            return outputs, grads
+
+        for chunk in (16, 32):
+            with self.subTest(chunk=chunk):
+                expected, grad_ref = run(chunk, 1)
+                actual, grads = run(chunk, 0)
+                for result, ref in zip(actual, expected):
+                    self.assertTrue(mx.array_equal(result, ref).item())
+                for index, (result, ref) in enumerate(zip(grads, grad_ref)):
+                    with self.subTest(gradient=index):
+                        self.assertTrue(mx.all(mx.isfinite(result)).item())
+                        self.assertEqualArray(result, ref, atol=2e-3, rtol=2e-2)
+
     @unittest.skipIf(not has_torch, "requires Torch")
     def test_gated_delta_fallback(self):
         for dims in self.fallback_dims:
@@ -302,10 +465,13 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
             self.skipTest("requires GPU")
 
         def run(args, chunk):
+            staged_chunk = (
+                {} if chunk is None else {"MLX_GATED_DELTA_STAGED_CHUNK": chunk}
+            )
             with mx.config.scoped_update(
                 MLX_GATED_DELTA_CHUNK=1 if chunk == 1 else 16,
                 MLX_GATED_DELTA_STAGED=1,
-                MLX_GATED_DELTA_STAGED_CHUNK=chunk,
+                **staged_chunk,
             ):
                 result = mx.fast.gated_delta_update(*args)
                 mx.eval(*result)
@@ -338,7 +504,7 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
             for beta in (0.9, 1.0):
                 args = (q, k, v, g, mx.full(g.shape, beta), state)
                 y_ref, state_ref = run(args, 1)
-                for chunk in (16, 32):
+                for chunk in (16, 32, None) if length == 2048 else (16, 32):
                     with self.subTest(
                         length=length, pattern=pattern, beta=beta, chunk=chunk
                     ):
@@ -382,7 +548,7 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
                 with mx.config.scoped_update(
                     MLX_ENABLE_TF32=1,  # make sure nax kernels are tested
                     MLX_GATED_DELTA_VJP_FALLBACK=1 if fallback else 0,
-                    MLX_GATED_DELTA_CHUNK_VJP=chunk,
+                    MLX_GATED_DELTA_CHUNK=chunk,
                 ):
                     outs, vjps = mx.vjp(f, primals, cotans)
                     mx.eval(outs, vjps)

@@ -133,6 +133,28 @@ def mlx_primitives_sdpa(q, k, v, scale, mask=None):
 
 
 class TestFastSDPA(mlx_tests.MLXTestCase):
+    def test_sdpa_mismatched_kv_lengths(self):
+        for dim, (k_len, v_len) in product((72, 73), ((33, 32), (32, 33), (0, 1))):
+            with self.subTest(dim=dim, k_len=k_len, v_len=v_len):
+                q = mx.zeros((1, 2, 65, dim), dtype=mx.float16)
+                k = mx.zeros((1, 1, k_len, dim), dtype=q.dtype)
+                v = mx.zeros((1, 1, v_len, dim), dtype=q.dtype)
+                with self.assertRaisesRegex(ValueError, "matching sequence lengths"):
+                    mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0)
+
+    def test_sdpa_empty_kv(self):
+        for dim, q_len in product((72, 73), (4, 65)):
+            q = mx.ones((1, 2, q_len, dim), dtype=mx.float16)
+            k = v = mx.zeros((1, 1, 0, dim), dtype=q.dtype)
+            empty_mask = mx.zeros((q_len, 0), dtype=mx.bool_)
+            for mask in (None, "causal", empty_mask):
+                with self.subTest(dim=dim, q_len=q_len, mask=type(mask).__name__):
+                    out = mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=1.0, mask=mask, force_fused=True
+                    )
+                    self.assertEqual(out.dtype, q.dtype)
+                    self.assertTrue(mx.array_equal(out, mx.zeros_like(q)).item())
+
     @unittest.skipIf(not mx.is_available(mx.gpu), "GPU kernel path only")
     def test_sdpa_head_dim_72(self):
         B, D, qH, kH = (1, 72, 8, 2)
@@ -160,14 +182,145 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 diff = mx.abs(out - ref) - atol * mx.abs(ref)
                 self.assertLessEqual(mx.max(diff).item(), atol)
 
-    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
-    def test_sdpa_pad_head_dim_opt_in(self):
+    @unittest.skipUnless(mx.metal.is_nax_available(), "requires NAX")
+    def test_sdpa_nax_d80_strided(self):
         if mx.default_device() != mx.gpu:
             self.skipTest("requires GPU")
-        with mx.config.scoped_update(MLX_SDPA_PAD_HEAD_DIM=1):
-            self.test_sdpa_head_dim_72()
-            self.test_sdpa_head_dim_80()
-            self.test_sdpa_head_dim_72_80_sinks()
+        mx.random.seed(16)
+        B, qH, kH, qL, kL = 2, 6, 2, 65, 95
+
+        def strided_input(length, heads, dim, dtype):
+            shape = (B, 2 * length + 1, heads)
+            x = mx.random.uniform(-1.0, 1.0, (*shape, dim), dtype)
+            guard = mx.full((*shape, 2), float("nan"), dtype)
+            x = mx.concatenate([guard, x, guard], axis=-1)
+            return x[:, 1::2, :, 2:-2].transpose(0, 2, 1, 3)
+
+        for dim, dtype in product((65, 72, 73, 79, 80), (mx.float16, mx.bfloat16)):
+            q = strided_input(qL, qH, dim, dtype)
+            k = strided_input(kL, kH, dim, dtype)
+            v = strided_input(kL, kH, dim, dtype)
+            scale = dim**-0.5
+            atol = 3e-4 if dtype == mx.float16 else 3e-3
+            additive = mx.random.uniform(-1.0, 1.0, (B, 1, 2 * qL, kL), dtype)
+            select_key = mx.arange(kL)[None, :] == mx.arange(kL - qL, kL)[:, None]
+            for mask in (None, "causal", additive[:, :, 1::2, :], select_key):
+                with self.subTest(dim=dim, dtype=dtype, mask=type(mask).__name__):
+                    out = mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=scale, mask=mask, force_fused=True
+                    )
+                    self.assertEqual(out.shape, (B, qH, qL, dim))
+                    if mask is select_key:
+                        ref = mx.repeat(v[:, :, kL - qL :, :], qH // kH, axis=1)
+                        self.assertTrue(mx.array_equal(out, ref).item())
+                    else:
+                        ref = mlx_ref_attn(
+                            q.astype(mx.float32),
+                            k.astype(mx.float32),
+                            v.astype(mx.float32),
+                            scale,
+                            mask,
+                        )
+                        self.assertTrue(mx.allclose(out, ref, atol=atol, rtol=atol).item())
+
+    @unittest.skipUnless(mx.metal.is_nax_available(), "requires NAX")
+    def test_sdpa_nax_d80_fully_masked_tail(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        for dim, k_len, dtype in product((72, 73), (1, 33), (mx.float16, mx.bfloat16)):
+            with self.subTest(dim=dim, k_len=k_len, dtype=dtype):
+                q = mx.ones((1, 2, 65, dim), dtype=dtype)
+                k = v = mx.ones((1, 1, k_len, dim), dtype=dtype)
+                mask = mx.zeros((65, k_len), dtype=mx.bool_)
+                ref = mlx_ref_attn(q, k, v, scale=1.0, mask=mask)
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=1.0, mask=mask, force_fused=True
+                )
+                self.assertTrue(mx.array_equal(ref, q).item())
+                self.assertTrue(mx.array_equal(out, ref).item())
+
+    def test_sdpa_d80_window_fully_masked(self):
+        on_gpu = mx.default_device() == mx.gpu
+        if on_gpu and not mx.metal.is_nax_available():
+            self.skipTest("requires BD80 NAX on GPU")
+        length = 128
+        for dim, dtype in product((72, 73, 80), (mx.float16, mx.bfloat16)):
+            with self.subTest(dim=dim, dtype=dtype):
+                shape = (1, 1, length, dim)
+                q = k = mx.zeros(shape, dtype=dtype)
+                v = mx.broadcast_to(
+                    (mx.arange(length) >= length // 2)[None, None, :, None],
+                    shape,
+                ).astype(dtype)
+                mask = mx.zeros((length, length), dtype=mx.bool_)
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=1.0, window_size=1, mask=mask
+                )
+                ref = mlx_ref_attn(q, k, v, mask=mask)
+                self.assertTrue(
+                    mx.array_equal(ref, mx.full(shape, 0.5, dtype)).item()
+                )
+                self.assertTrue(mx.array_equal(out, ref).item())
+
+                if on_gpu:
+                    with self.assertRaisesRegex(ValueError, "BD80 NAX"):
+                        mx.fast.scaled_dot_product_attention(
+                            q,
+                            k,
+                            v,
+                            scale=1.0,
+                            window_size=1,
+                            mask=mask,
+                            force_fused=True,
+                        )
+
+    @unittest.skipUnless(mx.metal.is_nax_available(), "requires NAX")
+    def test_sdpa_nax_d80_oversized_kv_pitch(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        for dim, sign, pitch_input in product((72, 73), (-1, 1), ("key", "value")):
+            with self.subTest(dim=dim, sign=sign, pitch_input=pitch_input):
+                q = mx.ones((1, 2, 65, dim), dtype=mx.float16)
+                row = mx.ones((1, 1, 1, dim), dtype=q.dtype)
+                # The only row fits in the source, but stepping by 32 rows overflows int.
+                pitch = sign * ((1 << 26) + 1)
+                pitched = mx.as_strided(row, row.shape, (0, 0, pitch, 1))
+                k, v = (pitched, row) if pitch_input == "key" else (row, pitched)
+                with self.assertRaisesRegex(ValueError, "NAX row stride"):
+                    mx.eval(
+                        mx.fast.scaled_dot_product_attention(
+                            q, k, v, scale=1.0, force_fused=True
+                        )
+                    )
+
+    @unittest.skipUnless(mx.metal.is_nax_available(), "requires NAX")
+    def test_sdpa_nax_d80_vjp(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        for dim in (72, 80):
+            with self.subTest(dim=dim):
+                q, k, v, scale, mask = prepare_inputs(
+                    1, 65, 95, dim, 4, 2, "causal", False, mx.float16
+                )
+
+                def fused(q, k, v):
+                    return mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=scale, mask=mask, force_fused=True
+                    )
+
+                def ref(q, k, v):
+                    return mlx_ref_attn(q, k, v, scale, mask)
+
+                cotan = mx.random.normal(q.shape, dtype=q.dtype)
+                with mx.config.scoped_update(MLX_SDPA_VJP_FALLBACK=0):
+                    _, grads = mx.vjp(fused, [q, k, v], [cotan])
+                _, expected = mx.vjp(
+                    ref,
+                    [x.astype(mx.float32) for x in (q, k, v)],
+                    [cotan.astype(mx.float32)],
+                )
+                for actual, target in zip(grads, expected):
+                    self.assertTrue(mx.allclose(actual, target, atol=1e-3, rtol=1e-2))
 
     @unittest.skipIf(not mx.is_available(mx.gpu), "GPU kernel path only")
     def test_sdpa_head_dim_80(self):

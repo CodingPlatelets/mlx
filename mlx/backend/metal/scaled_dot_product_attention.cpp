@@ -1,5 +1,6 @@
 // Copyright © 2024-26 Apple Inc.
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <sstream>
 
@@ -38,6 +39,12 @@ bool use_blocked_d512(
 bool use_nax_split(const array& q) {
   return metal::is_nax_available() && q.shape(-1) % 32 == 0 &&
       (env::enable_tf32() || q.dtype() != float32);
+}
+
+bool use_nax_d80(const array& q) {
+  const int dim = q.shape(-1);
+  return dim > 64 && dim <= 80 && metal::is_nax_available() &&
+      (q.dtype() == float16 || q.dtype() == bfloat16);
 }
 
 // Queries of up to 8 tokens whose heads sharing a KV head stack to more than
@@ -248,17 +255,33 @@ void sdpa_full_self_attention_nax(
     array* lse) {
   using namespace mlx::steel;
 
-  int bd = q.shape(-1);
-  int bv = v.shape(-1);
+  const int D = q.shape(-1);
+  int bd = (D > 64 && D <= 80) ? 80 : D;
+  int bv = bd == 80 ? 80 : v.shape(-1);
   int bq = bd == 512 ? 32 : 64;
   int bk = 32;
+
+  // Tile-local offsets use signed int. Batch and head offsets use int64_t.
+  auto validate_row_pitch = [](const array& x, int rows) {
+    const int limit = (std::numeric_limits<int>::max() - x.shape(3)) / rows;
+    const int64_t stride = x.strides(2);
+    if (stride < -limit || stride > limit) {
+      std::ostringstream msg;
+      msg << "[scaled_dot_product_attention] NAX row stride " << stride
+          << " exceeds the supported range for a " << rows << "-row tile.";
+      throw std::invalid_argument(msg.str());
+    }
+  };
+  validate_row_pitch(q, bq);
+  validate_row_pitch(o, bq);
+  validate_row_pitch(k, bk);
+  validate_row_pitch(v, bk);
 
   bool split_d = (bd == 256 || bd == 512);
   int wm = bd == 512 ? 2 : 4;
   int wn = split_d ? bd / 128 : 1;
   int B = q.shape(0);
   int H = q.shape(1);
-  int D = q.shape(3);
   int gqa_factor = q.shape(1) / k.shape(1);
 
   int qL = q.shape(2);
@@ -447,9 +470,10 @@ void sdpa_full_self_attention_metal(
 
   int qL = q.shape(2);
   int kL = k.shape(2);
-  if (metal::is_nax_available() &&
-      (D == 64 || D == 96 || D == 128 || D == 256 || D == 512) &&
-      (env::enable_tf32() || q.dtype() != float32)) {
+  if ((D == v.shape(-1) && use_nax_d80(q)) ||
+      (metal::is_nax_available() &&
+       (D == 64 || D == 96 || D == 128 || D == 256 || D == 512) &&
+       (env::enable_tf32() || q.dtype() != float32))) {
     return sdpa_full_self_attention_nax(
         /* const Stream& s = */ s,
         /* metal::Device& d = */ d,
@@ -463,80 +487,6 @@ void sdpa_full_self_attention_metal(
         /* const std::optional<array>& mask = */ mask,
         /* const std::optional<array>& sinks = */ sinks,
         /* array* lse = */ lse);
-  }
-
-  // Pad head dims 72 and 80 to 96 to reach the NAX kernel. The added lanes
-  // are zero and the caller's scale is retained. Enable by default only for
-  // long, unmasked half-precision attention, where the attention work can
-  // amortize the padding and output copy. The override is read per call.
-  //
-  // Skipped when the logsumexp is needed
-  bool pad_default = qL >= 512 && kL >= 512 && !do_causal_ && !mask && !sinks;
-  if ((D == 72 || D == 80) && lse == nullptr && metal::is_nax_available() &&
-      (q.dtype() == float16 || q.dtype() == bfloat16) &&
-      config::get("MLX_SDPA_PAD_HEAD_DIM", pad_default ? 1 : 0) == 1) {
-    constexpr int pad_to = 96;
-    auto& enc = metal::get_command_encoder(s);
-    array zero = array(0, q.dtype());
-
-    auto pad_head_dim = [&](const array& x) {
-      Shape padded_shape = x.shape();
-      padded_shape.back() = pad_to;
-      array xp(std::move(padded_shape), x.dtype(), nullptr, {});
-      fill_gpu(zero, xp, s);
-      // Explicit output strides: a [.., D] view over xp would be
-      // non-contiguous with span > size, so it cannot carry xp's flags.
-      copy_gpu_inplace(
-          /* const array& in = */ x,
-          /* array& out = */ xp,
-          /* const Shape& data_shape = */ x.shape(),
-          /* const Strides& i_strides = */ x.strides(),
-          /* const Strides& o_strides = */ xp.strides(),
-          /* int64_t i_offset = */ 0,
-          /* int64_t o_offset = */ 0,
-          /* CopyType ctype = */ CopyType::GeneralGeneral,
-          /* const Stream& s = */ s);
-      enc.add_temporary(xp);
-      return xp;
-    };
-
-    array qp = pad_head_dim(q);
-    array kp = pad_head_dim(k);
-    array vp = pad_head_dim(v);
-
-    Shape padded_out = o.shape();
-    padded_out.back() = pad_to;
-    array op(std::move(padded_out), o.dtype(), nullptr, {});
-    op.set_data(allocator::malloc(op.nbytes()));
-
-    sdpa_full_self_attention_nax(
-        /* const Stream& s = */ s,
-        /* metal::Device& d = */ d,
-        /* const array& q = */ qp,
-        /* const array& k = */ kp,
-        /* const array& v = */ vp,
-        /* const float scale = */ scale,
-        /* array& o = */ op,
-        /* bool do_causal_ = */ do_causal_,
-        /* int window_size_ = */ window_size_,
-        /* const std::optional<array>& mask = */ mask,
-        /* const std::optional<array>& sinks = */ sinks,
-        /* array* lse = */ nullptr);
-
-    // Slice the padded lanes back out into o's caller-chosen strides.
-    copy_gpu_inplace(
-        /* const array& in = */ op,
-        /* array& out = */ o,
-        /* const Shape& data_shape = */ o.shape(),
-        /* const Strides& i_strides = */ op.strides(),
-        /* const Strides& o_strides = */ o.strides(),
-        /* int64_t i_offset = */ 0,
-        /* int64_t o_offset = */ 0,
-        /* CopyType ctype = */ CopyType::GeneralGeneral,
-        /* const Stream& s = */ s);
-    enc.add_temporary(op);
-    enc.add_temporary(zero);
-    return;
   }
 
   using namespace mlx::steel;
@@ -1212,6 +1162,14 @@ std::tuple<bool, std::string> has_fused_kernel(
 
   std::ostringstream msg;
   if (query_sequence_length > 8) {
+    if (window_size > 0 && has_arr_mask && query_head_dim == value_head_dim &&
+        use_nax_d80(q)) {
+      // Window tile clipping can drop keys that contribute to the dense
+      // result when an array mask leaves an entire row masked.
+      return {
+          false,
+          "BD80 NAX does not support an array mask with sliding windows."};
+    }
     const bool supports_d512 = metal::is_nax_available() &&
         (env::enable_tf32() || q.dtype() != float32);
     const bool asymmetric = query_head_dim == 96 && value_head_dim == 64;
@@ -1220,12 +1178,14 @@ std::tuple<bool, std::string> has_fused_kernel(
          (query_head_dim == 64 || query_head_dim == 72 ||
           query_head_dim == 80 || query_head_dim == 96 ||
           query_head_dim == 128 || query_head_dim == 192 ||
-          query_head_dim == 256 || (query_head_dim == 512 && supports_d512)));
+          query_head_dim == 256 || (query_head_dim == 512 && supports_d512) ||
+          (!output_logsumexp && use_nax_d80(q))));
     if (!supported_head_dim) {
       msg << "the full attention kernel supports head dims "
           << "{64, 72, 80, 96, 128, 192, 256} with matching query/value dims, "
           << "or (query, value) head dims (96, 64), "
-          << "plus head dim 512 on NAX GPUs (float32 also requires TF32); got "
+          << "plus half-precision head dims 65 through 80 and head dim 512 "
+          << "on NAX GPUs (float32 also requires TF32); got "
           << "query head dim " << query_head_dim << " and value head dim "
           << value_head_dim << ".";
       return {false, msg.str()};

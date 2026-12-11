@@ -7,6 +7,13 @@
 #include "mlx/backend/metal/kernels/steel/gemm/nax.h"
 #include "mlx/backend/metal/kernels/fp_quantized_nax.h"
 
+#define instantiate_mxfp8_gather_qmv_wide(type) \
+  instantiate_kernel("mxfp8_gather_qmv_wide_" #type, mxfp8_gather_qmv_wide, type)
+
+instantiate_mxfp8_gather_qmv_wide(float)
+instantiate_mxfp8_gather_qmv_wide(float16_t)
+instantiate_mxfp8_gather_qmv_wide(bfloat16_t)
+
 ///////////////////////////////////////////////////////////////////////////////
 // fp_qmm_t_nax, fp_gather_qmm_t_nax, fp_qmm_t_nax_splitk
 ///////////////////////////////////////////////////////////////////////////////

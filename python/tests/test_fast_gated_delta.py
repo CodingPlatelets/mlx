@@ -290,6 +290,47 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
                 self.assertTrue(mx.all(hf == 0).item())
 
     @unittest.skipUnless(mx.metal.is_nax_available(), "requires NAX")
+    def test_gated_delta_staged_shared_chunk(self):
+        batch, length, hk, hv, d = 2, 81, 16, 32, 128
+        position = mx.arange(length)[None, :, None]
+        batch_index = mx.arange(batch)[:, None, None]
+        key_index = mx.arange(hk)[None, None, :]
+        value_head = mx.arange(hv)[None, None, :]
+        feature = mx.arange(d)
+        key = (position + 3 * key_index + 11 * batch_index) % d
+        q = k = (key[..., None] == feature).astype(mx.bfloat16)
+        value = (feature + value_head[..., None] + batch_index[..., None]) % d
+        v = mx.broadcast_to(value / 128, (batch, length, hv, d)).astype(mx.bfloat16)
+        g = mx.where(position == 31 + value_head % 3 + batch_index, 0.0, 1.0)
+        beta = mx.full(g.shape, 0.5)
+        h0 = mx.broadcast_to(value[:, 0, :, :, None] / 256, (batch, hv, d, d))
+
+        def unaligned(x):
+            data = mx.concatenate((mx.zeros((1,), dtype=x.dtype), x.flatten()))
+            return data[1:].reshape(x.shape)
+
+        def run(args, **config):
+            with mx.config.scoped_update(**config):
+                result = mx.fast.gated_delta_update(*args, stream=mx.gpu)
+                mx.eval(*result)
+                return result
+
+        args = (q, k, v, g, beta, h0)
+        expected = run(args, MLX_GATED_DELTA_CHUNK=1)
+        for aligned in (True, False):
+            inputs = args if aligned else (*map(unaligned, args[:3]), *args[3:])
+            for chunk in (16, 32):
+                with self.subTest(aligned=aligned, chunk=chunk):
+                    actual = run(
+                        inputs,
+                        MLX_GATED_DELTA_CHUNK=16,
+                        MLX_GATED_DELTA_STAGED=1,
+                        MLX_GATED_DELTA_STAGED_CHUNK=chunk,
+                    )
+                    for result, ref in zip(actual, expected):
+                        self.assertTrue(mx.array_equal(result, ref).item())
+
+    @unittest.skipUnless(mx.metal.is_nax_available(), "requires NAX")
     def test_gated_delta_staged_bfloat16_vjp(self):
         rng = mx.random.key(91)
         shape = (2, 65, 16, 128)

@@ -2708,19 +2708,93 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     )
                     self.assertTrue(mx.array_equal(actual, split).item())
 
+    @unittest.skipUnless(mx.metal.is_nax_available(), "requires NAX")
+    def test_mxfp8_small_gather_preserves_route_reduction(self):
+        if mx.default_device() != mx.gpu or not mx.device_info(mx.gpu)[
+            "architecture"
+        ].endswith("17d"):
+            self.skipTest("requires wide MXFP8 gather QMV")
+        top_k, experts = 8, 13
+        for k, n in ((2048, 512), (512, 2048), (512, 71)):
+            w = mx.random.normal((experts, n, k), key=mx.random.key(4)) * 0.125
+            weights, scales = mx.quantize(w, mode="mxfp8")
+            w_hat = mx.dequantize(weights, scales, mode="mxfp8").swapaxes(-1, -2)
+            # A one-word offset exercises the scalar weight load fallback.
+            unaligned = mx.concatenate(
+                (mx.zeros((1,), dtype=weights.dtype), weights.flatten())
+            )[1:].reshape(weights.shape)
+            routes = (7 * mx.arange(4 * top_k, dtype=mx.uint32)) % experts
+            routes = routes.reshape(4, top_k)
+            for tokens, broadcast in product(range(1, 5), (False, True)):
+                with self.subTest(k=k, n=n, tokens=tokens, broadcast=broadcast):
+                    rows = 1 if broadcast else top_k
+                    x = mx.random.normal(
+                        (tokens, rows, 1, k), key=mx.random.key(5)
+                    )
+                    x = (x * 0.125).astype(mx.bfloat16)
+                    rhs = routes[:tokens]
+                    actual = mx.gather_qmm(
+                        x, weights, scales, rhs_indices=rhs, mode="mxfp8"
+                    )
+                    fallback = mx.gather_qmm(
+                        x, unaligned, scales, rhs_indices=rhs, mode="mxfp8"
+                    )
+                    reference = mx.gather_mm(
+                        x.astype(mx.float32), w_hat, rhs_indices=rhs
+                    )
+                    single = mx.concatenate(
+                        [
+                            mx.gather_qmm(
+                                x[i : i + 1],
+                                weights,
+                                scales,
+                                rhs_indices=rhs[i : i + 1],
+                                mode="mxfp8",
+                            )
+                            for i in range(tokens)
+                        ]
+                    )
+                    lhs = mx.arange(tokens * rows, dtype=mx.uint32).reshape(
+                        tokens, rows
+                    )
+                    indexed = mx.gather_qmm(
+                        x.reshape(-1, 1, k),
+                        weights,
+                        scales,
+                        lhs_indices=lhs,
+                        rhs_indices=rhs,
+                        mode="mxfp8",
+                    )
+                    self.assertTrue(mx.array_equal(actual, single).item())
+                    self.assertTrue(mx.array_equal(actual, indexed).item())
+                    self.assertTrue(mx.array_equal(actual, fallback).item())
+                    self.assertEqualArray(
+                        actual.astype(mx.float32), reference, atol=3e-3, rtol=1e-2
+                    )
+
     @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
     def test_mxfp8_coalesced_qmv_attenuates_before_overflow(self):
         if not mx.device_info(mx.gpu)["architecture"].endswith("17d"):
             self.skipTest("requires coalesced MXFP8 QMV")
         # E4M3 code 0x7e is 448. Four unscaled products overflow FP32,
         # while the E8M0 scale makes the result finite.
-        x = mx.where(mx.arange(256) < 4, 2.0**120, 0).astype(mx.bfloat16)[None]
-        weights = mx.where(mx.arange(64) == 0, 0x7E7E7E7E, 0).astype(mx.uint32)
-        weights = mx.contiguous(mx.broadcast_to(weights, (32, 64)))
-        scales = mx.full((32, 8), 127 - 12, dtype=mx.uint8)
+        x = mx.where(mx.arange(512) < 4, 2.0**120, 0).astype(mx.bfloat16)[None]
+        weights = mx.where(mx.arange(128) == 0, 0x7E7E7E7E, 0).astype(mx.uint32)
+        weights = mx.contiguous(mx.broadcast_to(weights, (32, 128)))
+        scales = mx.full((32, 16), 127 - 12, dtype=mx.uint8)
         actual = mx.quantized_matmul(x, weights, scales, mode="mxfp8")
         expected = mx.full(actual.shape, 4 * 448 * 2.0**108, dtype=mx.bfloat16)
         self.assertTrue(mx.array_equal(actual, expected).item())
+        gathered = mx.gather_qmm(
+            x,
+            weights[None],
+            scales[None],
+            rhs_indices=mx.zeros((2,), dtype=mx.uint32),
+            mode="mxfp8",
+        )
+        self.assertTrue(
+            mx.array_equal(gathered, mx.broadcast_to(expected, gathered.shape)).item()
+        )
 
     def test_gather_qmm_sorted_mxfp8_many_experts(self):
         n, k = 64, 64

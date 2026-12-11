@@ -37,6 +37,13 @@ instantiate_attn_mask_helper(float16, half);
 instantiate_attn_mask_helper(bfloat16, bfloat);
 instantiate_attn_mask_helper(float32, float);
 
+#define instantiate_attn_d80(tname, dtype)                               \
+  instantiate_attn(tname, dtype, 64, 32, 80, 80, 4, 1, tname, dtype)      \
+  instantiate_attn(tname, dtype, 64, 32, 80, 80, 4, 1, bool_, bool)
+
+instantiate_attn_d80(float16, half);
+instantiate_attn_d80(bfloat16, bfloat);
+
 #define instantiate_attn_split(tname, dtype, bk, bd, wn)             \
   instantiate_kernel(                                                \
       "steel_attention_split_" #tname "_bk" #bk "_bd" #bd "_wn" #wn, \

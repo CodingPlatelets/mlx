@@ -804,6 +804,12 @@ array scaled_dot_product_attention(
         << ".";
     throw std::invalid_argument(msg.str());
   }
+  if (keys.shape(2) != values.shape(2)) {
+    std::ostringstream msg;
+    msg << "[scaled_dot_product_attention] keys and values must have matching sequence lengths; found "
+        << keys.shape(2) << " and " << values.shape(2) << ".";
+    throw std::invalid_argument(msg.str());
+  }
 
   // n_heads % n_kv_heads == 0; n_heads >= 1, n_kv_heads >= 1.
   if (n_q_heads % n_kv_heads != 0) {
@@ -960,6 +966,11 @@ array scaled_dot_product_attention(
     inputs.push_back(astype(*sinks, final_type, stream));
   }
 
+  Shape out_shape{q.shape(0), q.shape(1), q.shape(2), v.shape(3)};
+  if (k.shape(2) == 0) {
+    return zeros(out_shape, final_type, stream);
+  }
+
   bool is_training = detail::in_grad_tracing();
   bool has_fast_vjp = !ScaledDotProductAttentionVJP::use_fallback(q, stream);
   bool output_logsumexp = is_training && has_fast_vjp;
@@ -990,7 +1001,6 @@ array scaled_dot_product_attention(
       mask = contiguous(mask, false, stream);
       inputs[3] = broadcast_to(mask, inputs[3].shape(), stream);
     }
-    Shape out_shape{q.shape(0), q.shape(1), q.shape(2), v.shape(-1)};
     auto primitive = std::make_shared<ScaledDotProductAttention>(
         stream,
         fallback,

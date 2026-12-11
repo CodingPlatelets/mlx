@@ -82,10 +82,11 @@ gated_delta_plan(const array& q, const array& v, const array& g) {
       q.shape(2) == 16 && v.shape(2) == 32 && q.shape(1) >= 64 &&
       config::get("MLX_GATED_DELTA_STAGED", 1);
   if (staged) {
-    const int override = config::get("MLX_GATED_DELTA_STAGED_CHUNK", -1);
-    if (override == 32 || (override == -1 && q.shape(1) >= 2048)) {
-      chunk = 32;
+    int override = config::get("MLX_GATED_DELTA_CHUNK_SIZE", -1);
+    if (override == -1) {
+      override = config::get("MLX_GATED_DELTA_STAGED_CHUNK", -1);
     }
+    chunk = override == 32 ? 32 : 16;
   }
   return {chunk, staged, chunk};
 }
@@ -139,16 +140,19 @@ void encode_gated_delta_forward(
       constexpr int kernel_ckpt = 1;
       std::string base_name = fmt::format(
           "gated_delta_fused_nax_{}_{}_{}", suffix, chunk, kernel_ckpt);
-      const bool aligned = q.offset() % (4 * q.itemsize()) == 0 &&
-          k.offset() % (4 * k.itemsize()) == 0 &&
-          v.offset() % (4 * v.itemsize()) == 0 && h0.offset() % 16 == 0;
+      const int qk_alignment = chunk == 16 ? 16 : 4 * q.itemsize();
+      const bool qk_aligned = q.offset() % qk_alignment == 0 &&
+          k.offset() % qk_alignment == 0;
       auto dispatch = [&](mlx::gdn::NaxStage stage,
                           const std::string& name,
                           array& chunk_data,
                           MTL::Size grid,
                           MTL::Size threads) {
         const bool save = save_state && stage != mlx::gdn::Prepare;
-        const bool vector_load = stage == mlx::gdn::Propagate && aligned;
+        const bool vector_load = qk_aligned &&
+            ((stage == mlx::gdn::Prepare && chunk == 16) ||
+             (stage == mlx::gdn::Propagate &&
+              v.offset() % (4 * v.itemsize()) == 0 && h0.offset() % 16 == 0));
         metal::MTLFCList nax_consts = {
             {&save, MTL::DataType::DataTypeBool, 200},
             {&stage, MTL::DataType::DataTypeUShort, 202},
@@ -207,7 +211,7 @@ void encode_gated_delta_forward(
             base_name + "_propagate",
             chunks,
             MTL::Size(32, Dv / 16, value_heads),
-            MTL::Size(32, 2, 1));
+            MTL::Size(32, 4, 1));
       } else {
         auto dummy = scratch_alloc({1}, float32, s);
         dispatch(

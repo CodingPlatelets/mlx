@@ -73,6 +73,112 @@ struct DivOp {
   }
 };
 
+template <typename Tile, typename T>
+METAL_FUNC void load_attention_tile(
+    thread Tile& tile,
+    const device T* src,
+    int stride,
+    short rows,
+    short cols = Tile::kCols) {
+  if (cols != Tile::kCols) {
+    tile.load_safe(src, stride, short2(cols, rows));
+  } else if (rows != Tile::kRows) {
+    tile.load_rows(src, stride, rows);
+  } else {
+    tile.load(src, stride);
+  }
+}
+
+template <typename C, typename A, typename B>
+METAL_FUNC void attention_mma_tail(
+    thread BaseNAXFrag::dtype_frag_t<C>& accum,
+    const thread BaseNAXFrag::dtype_frag_t<A>& a0,
+    const thread BaseNAXFrag::dtype_frag_t<A>& a1,
+    const thread BaseNAXFrag::dtype_frag_t<B>& b0,
+    const thread BaseNAXFrag::dtype_frag_t<B>& b1) {
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16,
+      16,
+      32,
+      false,
+      false,
+      true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  auto a = op.template get_left_input_cooperative_tensor<A, B, C>();
+  auto b = op.template get_right_input_cooperative_tensor<A, B, C>();
+  auto c = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(a)>,
+      metal::remove_addrspace_t<decltype(b)>,
+      C>();
+  constexpr short elems = BaseNAXFrag::kElemsPerFrag;
+
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < elems; ++i) {
+    a[i] = a0[i];
+    a[elems + i] = a1[i];
+    b[i] = b0[i];
+    b[elems + i] = b1[i];
+    c[i] = accum[i];
+  }
+  op.run(a, b, c);
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < elems; ++i) {
+    accum[i] = c[i];
+  }
+}
+
+template <bool Static, int Count, int Step = 1, int Index = 0, typename F>
+[[clang::always_inline]] METAL_FUNC void for_attention_frag(F body) {
+  if constexpr (Static) {
+    if constexpr (Index < Count) {
+      [[clang::always_inline]] body(Index);
+      for_attention_frag<true, Count, Step, Index + Step>(body);
+    }
+  } else {
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < Count; i += Step) {
+      body(i);
+    }
+  }
+}
+
+template <typename Op, typename T>
+METAL_FUNC T attention_reduce_row(metal::vec<T, 4> row) {
+  T acc = Op::apply(Op::apply(row.x, row.y), Op::apply(row.z, row.w));
+  acc = Op::apply(acc, simd_shuffle_xor(acc, ushort(1)));
+  return Op::apply(acc, simd_shuffle_xor(acc, ushort(8)));
+}
+
+template <typename Op, bool Static, typename Tile, typename Rows>
+METAL_FUNC void attention_row_reduce(
+    const thread Tile& tile,
+    thread Rows& rows) {
+  if constexpr (Static) {
+    for_attention_frag<true, Tile::kTileCols>([&](short i) {
+      auto f = tile.frag_at(0, i);
+      rows.x = Op::apply(rows.x, attention_reduce_row<Op>(f.lo));
+      rows.y = Op::apply(rows.y, attention_reduce_row<Op>(f.hi));
+    });
+  } else {
+    tile.template row_reduce<Op>(rows);
+  }
+}
+
+template <typename Op, bool Static, typename Tile, typename Rows>
+METAL_FUNC void attention_row_bin_op(thread Tile& tile, thread Rows& rows) {
+  if constexpr (Static) {
+    for_attention_frag<true, Tile::kTileCols>([&](short i) {
+      using row_type = metal::vec<typename Tile::elem_type, 4>;
+      thread auto& f = tile.frag_at(0, i);
+      f.lo = Op::apply(f.lo, row_type(rows.x));
+      f.hi = Op::apply(f.hi, row_type(rows.y));
+    });
+  } else {
+    tile.template row_bin_op<Op>(rows);
+  }
+}
+
 // clang-format off
 template <
     typename T,
@@ -149,7 +255,10 @@ template <
   // HeadDim frags (all warps load the same frags)
   constexpr int TD = BD / kU;
   constexpr int TV = BV / kU;
-  static_assert(BD % kU == 0 && BV % (2 * kU) == 0, "Invalid head dimensions");
+  constexpr bool narrow_head = BD == 80 && BV == 80;
+  static_assert(
+      BD % kU == 0 && (BV % (2 * kU) == 0 || narrow_head),
+      "Invalid head dimensions");
   // KV seq frags per warp
   constexpr short TK = BK / kU;
 
@@ -157,7 +266,9 @@ template <
   using otile_t = NAXTile<AccumType, TQ, TV>;
   otile_t Otile;
 
-  Otile.clear();
+  for_attention_frag<narrow_head, TV>([&](short id) {
+    Otile.frag_at(0, id) = typename otile_t::frag_type(0);
+  });
 
   // Prepare mma tile offsets
   const short tm = kU * TQ * simd_group_id;
@@ -236,6 +347,19 @@ template <
 
   const short lim_rows_q = params->qL_rem - tm;
   const short lim_rows_k = params->kL_rem;
+  const short head_tail = narrow_head ? params->D - (BD - kU) : kU;
+
+  NAXTile<T, 1, TD> query;
+  if constexpr (narrow_head) {
+    const short rows = !align_Q && is_last_q ? lim_rows_q : kU;
+    for_attention_frag<true, TD>([&](short id) {
+      const short cols = id == TD - 1 ? head_tail : kU;
+      NAXTile<T, 1, 1> Qtile;
+      load_attention_tile(
+          Qtile, Q + id * kU, int(params->Q_strides[2]), rows, cols);
+      query.frag_at(0, id) = Qtile.frag_at(0, 0);
+    });
+  }
 
   // Loop over KV seq length
   for (int kb = kb_start; kb < kb_lim; kb++) {
@@ -245,83 +369,51 @@ template <
     using stile_t = NAXTile<AccumType, TQ, TK>;
     stile_t Stile;
 
-    Stile.clear();
+    for_attention_frag<narrow_head, TK>([&](short ik) {
+      Stile.frag_at(0, ik) = typename stile_t::frag_type(0);
+    });
 
-    STEEL_PRAGMA_UNROLL
-    for (short iq = 0; iq < TQ; iq++) {
-      STEEL_PRAGMA_UNROLL
-      for (short ik = 0; ik < TK; ik += 2) {
-        // Unrolling the head-dim loop by 4, rather than fully, potentially
-        // lets the compiler interleave the next K-tile loads with the running
-        // mma chain instead of hoisting all TD loads up front and is faster
-        // for head dim 128.
+    for_attention_frag<narrow_head, TK, 2>([&](short ik) {
+      auto qk = [&](short id) {
+        NAXTile<T, 1, 1> Qtile;
+        NAXTile<T, 2, 1> Ktile;
+
+        const int K_load_off = ik * kU * int(params->K_strides[2]) + id * kU;
+
+        const short cols = narrow_head && id == TD - 1 ? head_tail : kU;
+        const short rows_k =
+            !align_K && is_last_k ? lim_rows_k - ik * kU : 2 * kU;
+        if constexpr (!narrow_head) {
+          const short rows_q = !align_Q && is_last_q ? lim_rows_q : kU;
+          load_attention_tile(
+              Qtile, Q + id * kU, int(params->Q_strides[2]), rows_q);
+        }
+        load_attention_tile(
+            Ktile, K + K_load_off, int(params->K_strides[2]), rows_k, cols);
+
+        stile_t::NAXFrag_t::mma(
+            Stile.frag_at(0, ik),
+            Stile.frag_at(0, ik + 1),
+            narrow_head ? query.frag_at(0, id) : Qtile.frag_at(0, 0),
+            metal::false_type{},
+            Ktile.frag_at(0, 0),
+            Ktile.frag_at(1, 0),
+            metal::true_type{});
+      };
+      if constexpr (narrow_head) {
+        for_attention_frag<true, TD>(qk);
+      } else {
+        // Keep part of the head-dim loop rolled for the existing tiles.
 #pragma clang loop unroll_count(4)
-        for (short id = 0; id < TD; id++) {
-          NAXTile<T, 1, 1> Qtile;
-          NAXTile<T, 2, 1> Ktile;
-
-          const int Q_load_off = iq * kU * int(params->Q_strides[2]) + id * kU;
-          const int K_load_off = ik * kU * int(params->K_strides[2]) + id * kU;
-
-          if (!align_Q && is_last_q) {
-            Qtile.load_rows(
-                Q + Q_load_off,
-                int(params->Q_strides[2]),
-                lim_rows_q - iq * kU);
-          } else {
-            Qtile.load(Q + Q_load_off, int(params->Q_strides[2]));
-          }
-
-          if (!align_K && is_last_k) {
-            Ktile.load_rows(
-                K + K_load_off,
-                int(params->K_strides[2]),
-                lim_rows_k - ik * kU);
-          } else {
-            Ktile.load(K + K_load_off, int(params->K_strides[2]));
-          }
-
-          stile_t::NAXFrag_t::mma(
-              Stile.frag_at(iq, ik),
-              Stile.frag_at(iq, ik + 1),
-              Qtile.frag_at(0, 0),
-              metal::false_type{},
-              Ktile.frag_at(0, 0),
-              Ktile.frag_at(1, 0),
-              metal::true_type{});
+        for (short id = 0; id < TD; ++id) {
+          qk(id);
         }
       }
-    }
+    });
 
     // Scale S
-    STEEL_PRAGMA_UNROLL
-    for (short ii = 0; ii < stile_t::kElemsPerTile; ii++) {
-      Stile.elems()[ii] *= float(scale2);
-    }
-
-    // Mask out length sequence
-    if (!align_K && is_last_k) {
-      constexpr auto neg_inf = Limits<AccumType>::finite_min;
-
-      STEEL_PRAGMA_UNROLL
-      for (short iq = 0; iq < TQ; iq++) {
-        STEEL_PRAGMA_UNROLL
-        for (short ik = 0; ik < TK; ik++) {
-          const short col_pos = ik * kU + sn;
-
-          thread auto& fg = Stile.frag_at(iq, ik);
-
-          STEEL_PRAGMA_UNROLL
-          for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
-            STEEL_PRAGMA_UNROLL
-            for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
-              const auto loc = ii * stile_t::kFragThrCols + jj;
-              fg[loc] = ((col_pos + jj) < params->kL_rem) ? fg[loc] : neg_inf;
-            }
-          }
-        }
-      }
-    }
+    for_attention_frag<narrow_head, TK>(
+        [&](short ik) { Stile.frag_at(0, ik) *= AccumType(scale2); });
 
     // Mask out if causal or at the window edge
     const bool is_causal_masked = do_causal && (kb >= kb_min_causal);
@@ -334,38 +426,33 @@ template <
       const int base_row = tid.x * BQ + params->qL_off + tm;
       const int base_col = kb * BK;
 
-      STEEL_PRAGMA_UNROLL
-      for (short iq = 0; iq < TQ; iq++) {
+      for_attention_frag<narrow_head, TK>([&](short ik) {
+        thread auto& fg = Stile.frag_at(0, ik);
+
         STEEL_PRAGMA_UNROLL
-        for (short ik = 0; ik < TK; ik++) {
-          thread auto& fg = Stile.frag_at(iq, ik);
-
+        for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
           STEEL_PRAGMA_UNROLL
-          for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
-            STEEL_PRAGMA_UNROLL
-            for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
-              const auto r =
-                  base_row + iq * kU + ii * stile_t::kFragRowsJump + sm;
-              const auto c = base_col + ik * kU + jj + sn;
-              const auto loc = ii * stile_t::kFragThrCols + jj;
+          for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
+            const auto r = base_row + ii * stile_t::kFragRowsJump + sm;
+            const auto c = base_col + ik * kU + jj + sn;
+            const auto loc = ii * stile_t::kFragThrCols + jj;
 
-              if (has_window) {
-                if (is_causal_masked) {
-                  fg[loc] = (r < c) ? neg_inf : fg[loc];
-                }
-                if (is_win_lo_masked) {
-                  fg[loc] = ((r - c) >= window_size) ? neg_inf : fg[loc];
-                }
-                if (is_win_hi_masked) {
-                  fg[loc] = ((c - r) >= window_size) ? neg_inf : fg[loc];
-                }
-              } else if (do_causal) {
+            if (has_window) {
+              if (is_causal_masked) {
                 fg[loc] = (r < c) ? neg_inf : fg[loc];
               }
+              if (is_win_lo_masked) {
+                fg[loc] = ((r - c) >= window_size) ? neg_inf : fg[loc];
+              }
+              if (is_win_hi_masked) {
+                fg[loc] = ((c - r) >= window_size) ? neg_inf : fg[loc];
+              }
+            } else if (do_causal) {
+              fg[loc] = (r < c) ? neg_inf : fg[loc];
             }
           }
         }
-      }
+      });
     }
 
     // Other masking as needed
@@ -381,65 +468,78 @@ template <
       using mfrag_t = typename mtile_t::frag_type;
 
       if (base_row + BQ <= params->qL && base_col + BK <= params->kL) {
-        for (short iq = 0; iq < TQ; iq++) {
+        for_attention_frag<narrow_head, TK>([&](short ik) {
+          const int row_pos = base_row;
+          const int col_pos = base_col + ik * kU;
+
+          mfrag_t mfrag;
+          mtile_t::NAXFrag_t::load(
+              mfrag,
+              mask,
+              int64_t(mask_params->M_strides[2]),
+              Int<1>{},
+              row_pos,
+              col_pos);
+
+          thread auto& fg = Stile.frag_at(0, ik);
+
           STEEL_PRAGMA_UNROLL
-          for (short ik = 0; ik < TK; ik++) {
-            const int row_pos = base_row + iq * kU;
-            const int col_pos = base_col + ik * kU;
-
-            mfrag_t mfrag;
-            mtile_t::NAXFrag_t::load(
-                mfrag,
-                mask,
-                int64_t(mask_params->M_strides[2]),
-                Int<1>{},
-                row_pos,
-                col_pos);
-
-            thread auto& fg = Stile.frag_at(iq, ik);
-
-            STEEL_PRAGMA_UNROLL
-            for (short jj = 0; jj < mtile_t::kElemsPerFrag; jj++) {
-              if constexpr (is_bool) {
-                fg[jj] = mfrag[jj] ? fg[jj] : neg_inf;
-              } else {
-                fg[jj] += M_LOG2E_F * AccumType(mfrag[jj]);
-              }
+          for (short jj = 0; jj < mtile_t::kElemsPerFrag; jj++) {
+            if constexpr (is_bool) {
+              fg[jj] = mfrag[jj] ? fg[jj] : neg_inf;
+            } else {
+              fg[jj] += M_LOG2E_F * AccumType(mfrag[jj]);
             }
           }
-        }
+        });
       } else {
-        STEEL_PRAGMA_UNROLL
-        for (short iq = 0; iq < TQ; iq++) {
+        for_attention_frag<narrow_head, TK>([&](short ik) {
+          const int row_pos = base_row;
+          const int col_pos = base_col + ik * kU;
+
+          mfrag_t mfrag;
+          mtile_t::NAXFrag_t::load_safe(
+              mfrag,
+              mask,
+              int64_t(mask_params->M_strides[2]),
+              Int<1>{},
+              params->qL,
+              params->kL,
+              row_pos,
+              col_pos);
+
+          thread auto& fg = Stile.frag_at(0, ik);
+
           STEEL_PRAGMA_UNROLL
-          for (short ik = 0; ik < TK; ik++) {
-            const int row_pos = base_row + iq * kU;
-            const int col_pos = base_col + ik * kU;
-
-            mfrag_t mfrag;
-            mtile_t::NAXFrag_t::load_safe(
-                mfrag,
-                mask,
-                int64_t(mask_params->M_strides[2]),
-                Int<1>{},
-                params->qL,
-                params->kL,
-                row_pos,
-                col_pos);
-
-            thread auto& fg = Stile.frag_at(iq, ik);
-
-            STEEL_PRAGMA_UNROLL
-            for (short jj = 0; jj < mtile_t::kElemsPerFrag; jj++) {
-              if constexpr (is_bool) {
-                fg[jj] = mfrag[jj] ? fg[jj] : neg_inf;
-              } else {
-                fg[jj] += M_LOG2E_F * AccumType(mfrag[jj]);
-              }
+          for (short jj = 0; jj < mtile_t::kElemsPerFrag; jj++) {
+            if constexpr (is_bool) {
+              fg[jj] = mfrag[jj] ? fg[jj] : neg_inf;
+            } else {
+              fg[jj] += M_LOG2E_F * AccumType(mfrag[jj]);
             }
           }
-        }
+        });
       }
+    }
+
+    // BD80 padding must have zero weight even when every logical key is masked.
+    if (!align_K && is_last_k) {
+      constexpr AccumType pad_score =
+          narrow_head ? -INFINITY : Limits<AccumType>::finite_min;
+
+      for_attention_frag<narrow_head, TK>([&](short ik) {
+        const short col_pos = ik * kU + sn;
+        thread auto& fg = Stile.frag_at(0, ik);
+
+        STEEL_PRAGMA_UNROLL
+        for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
+          STEEL_PRAGMA_UNROLL
+          for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
+            const auto loc = ii * stile_t::kFragThrCols + jj;
+            fg[loc] = col_pos + jj < lim_rows_k ? fg[loc] : pad_score;
+          }
+        }
+      });
     }
 
     // Do softmax
@@ -453,10 +553,10 @@ template <
     }
 
     // Row max
-    Stile.template row_reduce<MaxOp>(new_max);
+    attention_row_reduce<MaxOp, narrow_head>(Stile, new_max);
 
     // exp(Si - rowmax(Si))
-    Stile.template row_bin_op<ExpSubOp>(new_max);
+    attention_row_bin_op<ExpSubOp, narrow_head>(Stile, new_max);
 
     // Factor exp(rowmax(Si) - rowmax(Si-1))
     STEEL_PRAGMA_UNROLL
@@ -471,49 +571,55 @@ template <
       sum_score[i] = sum_score[i] * factor[i];
     }
 
-    Stile.template row_reduce<SumOp>(sum_score);
+    attention_row_reduce<SumOp, narrow_head>(Stile, sum_score);
 
     // Update O
-    Otile.template row_bin_op<MulOp>(factor);
+    attention_row_bin_op<MulOp, narrow_head>(Otile, factor);
 
     simdgroup_barrier(mem_flags::mem_none);
 
     // Do O = P @ V
-    STEEL_PRAGMA_UNROLL
-    for (short iq = 0; iq < TQ; iq++) {
-      STEEL_PRAGMA_UNROLL
-      for (short id = 0; id < TV; id += 2) {
-        if constexpr (BV == 128) {
-          if (id == 4) {
-            threadgroup_barrier(mem_flags::mem_none);
-          }
-        }
-
-        STEEL_PRAGMA_UNROLL
-        for (short ik = 0; ik < TK; ik++) {
-          NAXTile<T, 1, 2> Vtile;
-
-          const int V_load_off = ik * kU * int(params->V_strides[2]) + id * kU;
-
-          if (!align_K && is_last_k) {
-            Vtile.load_rows(
-                V + V_load_off,
-                int(params->V_strides[2]),
-                lim_rows_k - ik * kU);
-          } else {
-            Vtile.load(V + V_load_off, int(params->V_strides[2]));
-          }
-
-          otile_t::NAXFrag_t::mma(
-              Otile.frag_at(iq, id),
-              Otile.frag_at(iq, id + 1),
-              Stile.frag_at(iq, ik),
-              metal::false_type{},
-              Vtile.frag_at(0, 0),
-              Vtile.frag_at(0, 1),
-              metal::false_type{});
+    for_attention_frag<narrow_head, TV - (TV % 2), 2>([&](short id) {
+      if constexpr (BV == 128) {
+        if (id == 4) {
+          threadgroup_barrier(mem_flags::mem_none);
         }
       }
+
+      for_attention_frag<narrow_head, TK>([&](short ik) {
+        NAXTile<T, 1, 2> Vtile;
+
+        const int V_load_off = ik * kU * int(params->V_strides[2]) + id * kU;
+
+        if (!align_K && is_last_k) {
+          Vtile.load_rows(
+              V + V_load_off, int(params->V_strides[2]), lim_rows_k - ik * kU);
+        } else {
+          Vtile.load(V + V_load_off, int(params->V_strides[2]));
+        }
+
+        otile_t::NAXFrag_t::mma(
+            Otile.frag_at(0, id),
+            Otile.frag_at(0, id + 1),
+            Stile.frag_at(0, ik),
+            metal::false_type{},
+            Vtile.frag_at(0, 0),
+            Vtile.frag_at(0, 1),
+            metal::false_type{});
+      });
+    });
+    if constexpr (narrow_head) {
+      static_assert(TK == 2, "The output tail uses both key fragments");
+      NAXTile<T, 2, 1> Vtail;
+      const short rows_k = !align_K && is_last_k ? lim_rows_k : BK;
+      load_attention_tile(
+          Vtail, V + (BV - kU), int(params->V_strides[2]), rows_k, head_tail);
+      attention_mma_tail(
+          Otile.frag_at(0, TV - 1),
+          Stile.frag_at(0, 0),
+          Stile.frag_at(0, 1),
+          Vtail.frag_at(0, 0),
+          Vtail.frag_at(1, 0));
     }
 
     // Prepare for next iteration
@@ -531,7 +637,7 @@ template <
     rcp[i] = 1.f / sum_score[i];
   }
 
-  Otile.template row_bin_op<MulOp>(rcp);
+  attention_row_bin_op<MulOp, narrow_head>(Otile, rcp);
 
   if (save_lse && sn == 0) {
     STEEL_PRAGMA_UNROLL
@@ -546,7 +652,28 @@ template <
   // Store results
   O += tm * int(params->O_strides[2]);
 
-  if (!align_Q && is_last_q) {
+  if constexpr (narrow_head) {
+    const short rows = !align_Q && is_last_q ? lim_rows_q : kU;
+    if (rows <= 0) {
+      return;
+    }
+
+    for_attention_frag<true, TV - 1>([&](short id) {
+      otile_t::NAXFrag_t::store_rows(
+          Otile.frag_at(0, id),
+          O + id * kU,
+          int(params->O_strides[2]),
+          Int<1>{},
+          rows);
+    });
+    otile_t::NAXFrag_t::store_safe(
+        Otile.frag_at(0, TV - 1),
+        O + BV - kU,
+        int(params->O_strides[2]),
+        Int<1>{},
+        rows,
+        head_tail);
+  } else if (!align_Q && is_last_q) {
     if (lim_rows_q <= 0)
       return;
 

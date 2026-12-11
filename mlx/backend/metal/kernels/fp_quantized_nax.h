@@ -99,6 +99,142 @@ METAL_FUNC vec<float, 8> unpack_mxfp8(uint2 words) {
 #endif
 }
 
+METAL_FUNC uint4 mxfp8_qmv_transpose_packs(uint4 words, uint lane) {
+  // Exchange the two high lane bits with the two packed-word bits.
+  const bool swap8 = (lane & 8) != 0;
+  const uint2 from8 = simd_shuffle_xor(swap8 ? words.xz : words.yw, ushort(8));
+  const uint2 even = swap8 ? from8 : words.xz;
+  const uint2 odd = swap8 ? words.yw : from8;
+  const uint2 lo = uint2(even.x, odd.x);
+  const uint2 hi = uint2(even.y, odd.y);
+  const bool swap16 = (lane & 16) != 0;
+  const uint2 from16 = simd_shuffle_xor(swap16 ? lo : hi, ushort(16));
+  return uint4(swap16 ? from16 : lo, swap16 ? hi : from16);
+}
+
+template <typename T, int Step = 0>
+METAL_FUNC float mxfp8_qmv_wide_accumulate(
+    uint4 words,
+    const thread float4 (&x)[4],
+    const device uint8_t* scales,
+    uint group,
+    float sum) {
+  const float4 a = x[Step];
+  const float4 decoded = unpack_mxfp8(words[Step]);
+  const float scale = dequantize_scale<float, 32>(scales[4 * Step + group]);
+  const float product = dot(decoded, a);
+  if constexpr (!metal::is_same_v<T, half>) {
+    if (scale < 1.0f && !isfinite(product)) {
+      sum += dot(decoded, a * scale);
+    } else {
+      sum += scale * product;
+    }
+  } else {
+    sum += scale * product;
+  }
+  if constexpr (Step + 1 < 4) {
+    return mxfp8_qmv_wide_accumulate<T, Step + 1>(words, x, scales, group, sum);
+  }
+  return sum;
+}
+
+template <typename T, int RN, int Row = 0>
+METAL_FUNC void mxfp8_qmv_wide_block(
+    const device uint4* w,
+    const device uint8_t* scales,
+    const thread float4 (&x)[4],
+    thread float (&sums)[RN],
+    int K,
+    uint lane,
+    uint group) {
+  const uint4 words = mxfp8_qmv_transpose_packs(w[size_t(Row) * (K / 16)], lane);
+  sums[Row] = mxfp8_qmv_wide_accumulate<T>(
+      words, x, scales + size_t(Row) * (K / 32), group, sums[Row]);
+  if constexpr (Row + 1 < RN) {
+    mxfp8_qmv_wide_block<T, RN, Row + 1>(w, scales, x, sums, K, lane, group);
+  }
+}
+
+template <typename T, int RN, int Row = 0>
+METAL_FUNC void mxfp8_qmv_wide_store(
+    device T* y,
+    const thread float (&sums)[RN],
+    uint lane) {
+  // Restore the original lane order before reducing each row.
+  const ushort source = lane / 4 + 8 * (lane % 4);
+  const float sum = simd_sum(simd_shuffle(sums[Row], source));
+  if (lane == 0) {
+    y[Row] = static_cast<T>(sum);
+  }
+  if constexpr (Row + 1 < RN) {
+    mxfp8_qmv_wide_store<T, RN, Row + 1>(y, sums, lane);
+  }
+}
+
+template <typename T, int RN>
+METAL_FUNC void mxfp8_gather_qmv_wide_rows(
+    const device uint4* w,
+    const device uint8_t* scales,
+    const device vec<T, 4>* x,
+    device T* y,
+    int K,
+    uint lane) {
+  constexpr int block_k = SIMD_SIZE * 16;
+  const uint k_lane = 4 * (lane % 8) + lane / 8;
+  float sums[RN] = {};
+  for (int k = 0; k < K; k += block_k) {
+    const auto a = x + k / 4 + k_lane;
+    const float4 inputs[4] = {float4(a[0]),
+                             float4(a[SIMD_SIZE]),
+                             float4(a[2 * SIMD_SIZE]),
+                             float4(a[3 * SIMD_SIZE])};
+    mxfp8_qmv_wide_block<T, RN>(
+        w + k / 16 + lane, scales + k / 32, inputs, sums, K, lane, k_lane / 8);
+  }
+  mxfp8_qmv_wide_store<T, RN>(y, sums, lane);
+}
+
+template <typename T>
+[[kernel]] void mxfp8_gather_qmv_wide(
+    const device uint4* weights [[buffer(0)]],
+    const device uint8_t* scales [[buffer(1)]],
+    const device vec<T, 4>* x [[buffer(2)]],
+    const device uint32_t* lhs [[buffer(3)]],
+    const device uint32_t* rhs [[buffer(4)]],
+    device T* y [[buffer(5)]],
+    constant int& K [[buffer(6)]],
+    constant int& N [[buffer(7)]],
+    constant int& batch_ndims [[buffer(8)]],
+    const constant int* batch_shape [[buffer(9)]],
+    const constant int64_t* lhs_strides [[buffer(10)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint RN = 4;
+  constexpr uint simds = 4;
+  const uint first_n = (tid.x * simds + simd_group) * RN;
+  if (first_n >= uint(N)) {
+    return;
+  }
+  const uint route = tid.z;
+  const int64_t loc = batch_ndims == 1
+      ? int64_t(route) * lhs_strides[0]
+      : elem_to_loc<int64_t>(route, batch_shape, lhs_strides, batch_ndims);
+  const size_t weight_row = size_t(rhs[route]) * N + first_n;
+  const auto w = weights + weight_row * (K / 16);
+  const auto s = scales + weight_row * (K / 32);
+  const auto a = x + size_t(lhs[loc]) * (K / 4);
+  const auto out = y + size_t(route) * N + first_n;
+  if (first_n + RN <= uint(N)) {
+    mxfp8_gather_qmv_wide_rows<T, RN>(w, s, a, out, K, lane);
+  } else {
+    for (uint n = 0; n < uint(N) - first_n; ++n) {
+      mxfp8_gather_qmv_wide_rows<T, 1>(
+          w + n * (K / 16), s + n * (K / 32), a, out + n, K, lane);
+    }
+  }
+}
+
 template <
     typename T,
     short BROWS,

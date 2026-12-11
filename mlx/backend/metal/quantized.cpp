@@ -1852,13 +1852,26 @@ void mxfp8_gather_qmv_coalesced(
     const Stream& s) {
   constexpr int rn = 4;
   const auto type = get_type_string(x.dtype());
+  // A wide load covers 16 consecutive codes per lane of a full SIMD group.
+  const bool wide = metal::is_nax_available() && K % 512 == 0 &&
+      w.offset() % 16 == 0;
   std::string name;
-  concatenate(name, "mxfp8_gather_qmv_coalesced_", type, "_rn_", rn);
-  auto kernel = get_quantized_kernel(
-      d,
-      name,
-      get_template_definition(name, "mxfp8_gather_qmv_coalesced", type, rn),
-      "mxfp8");
+  MTL::ComputePipelineState* kernel;
+  if (wide) {
+    concatenate(name, "mxfp8_gather_qmv_wide_", type);
+    kernel = get_qmm_nax_kernel(
+        d,
+        name,
+        get_template_definition(name, "mxfp8_gather_qmv_wide", type),
+        "mxfp8");
+  } else {
+    concatenate(name, "mxfp8_gather_qmv_coalesced_", type, "_rn_", rn);
+    kernel = get_quantized_kernel(
+        d,
+        name,
+        get_template_definition(name, "mxfp8_gather_qmv_coalesced", type, rn),
+        "mxfp8");
+  }
   auto [shape, strides] =
       collapse_contiguous_dims(lhs_indices.shape(), lhs_indices.strides());
   const int ndims = shape.size();
@@ -1875,7 +1888,13 @@ void mxfp8_gather_qmv_coalesced(
   encoder.set_bytes(ndims, 8);
   encoder.set_vector_bytes(shape, 9);
   encoder.set_vector_bytes(strides, 10);
-  dispatch_mxfp8_qmv(encoder, N, rn, B);
+  if (wide) {
+    constexpr int simds = 4;
+    encoder.dispatch_threadgroups(
+        MTL::Size(ceildiv(N, rn * simds), 1, B), MTL::Size(32 * simds, 1, 1));
+  } else {
+    dispatch_mxfp8_qmv(encoder, N, rn, B);
+  }
 }
 
 void gather_qmv(
